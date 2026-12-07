@@ -63,16 +63,17 @@ enum ApplicationAudioResolver {
         }
         let processes = ids.map { id -> AudioCaptureProcess in
             address.mSelector = kAudioProcessPropertyBundleID
-            var bundle: CFString = "" as CFString
-            size = UInt32(MemoryLayout<CFString>.size)
-            _ = withUnsafeMutablePointer(to: &bundle) {
+            var value: Unmanaged<CFString>?
+            size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            let bundleStatus = withUnsafeMutablePointer(to: &value) {
                 AudioObjectGetPropertyData(id, &address, 0, nil, &size, $0)
             }
+            let bundleID = (bundleStatus == noErr ? value?.takeRetainedValue() as String? : nil) ?? ""
             address.mSelector = kAudioProcessPropertyPID
             var pid: pid_t = 0
             size = UInt32(MemoryLayout<pid_t>.size)
             _ = AudioObjectGetPropertyData(id, &address, 0, nil, &size, &pid)
-            return AudioCaptureProcess(objectID: id, bundleID: bundle as String,
+            return AudioCaptureProcess(objectID: id, bundleID: bundleID,
                 bundlePath: NSRunningApplication(processIdentifier: pid)?.bundleURL?.path)
         }
         let bundlePath = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleID)?.path

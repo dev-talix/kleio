@@ -29,6 +29,9 @@ final class SystemAudioTap {
         }
     }
 
+    private static let writeQueueKey = DispatchSpecificKey<UInt8>()
+    private static let listenerQueueKey = DispatchSpecificKey<UInt8>()
+
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
@@ -39,7 +42,10 @@ final class SystemAudioTap {
     private var readiness: AtomicBool?
     private var listeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     private let writeQueue = DispatchQueue(label: "app.talix.scribe.systemtap")
+    private let listenerQueue = DispatchQueue(label: "app.talix.scribe.systemtap.listener")
     private let paused = AtomicBool()
+    private let errorLock = NSLock()
+    private var _firstWriteError = ""
     /// Diagnostics: raw IO callbacks seen / buffer conversions failed.
     let callbackCount = AtomicCounter()
     let conversionFailures = AtomicCounter()
@@ -47,9 +53,21 @@ final class SystemAudioTap {
     private(set) var tapFormatDescription = ""
     /// First callback's raw buffer-list layout, for diagnostics.
     private(set) var firstBufferDescription = ""
-    private(set) var firstWriteError = ""
+    var firstWriteError: String {
+        errorLock.lock(); defer { errorLock.unlock() }
+        return _firstWriteError
+    }
 
     private(set) var fileURL: URL?
+
+    init() {
+        writeQueue.setSpecific(key: Self.writeQueueKey, value: 1)
+        listenerQueue.setSpecific(key: Self.listenerQueueKey, value: 1)
+    }
+
+    deinit {
+        stop()
+    }
 
     func start(writingTo url: URL, processes: [AudioObjectID]? = nil, clock: RecordingClock? = nil,
                onError: (@Sendable (String) -> Void)? = nil, onLevel: @escaping @Sendable (Float) -> Void) throws {
@@ -59,8 +77,11 @@ final class SystemAudioTap {
 
     /// Starts the Core Audio tap for level confirmation only. No file is
     /// created and no audio buffers are retained.
-    func startMetering(onLevel: @escaping @Sendable (Float) -> Void) throws {
-        do { try start(writingTo: nil, processes: nil, clock: nil, onError: nil, onLevel: onLevel) }
+    func startMetering(
+        onError: (@Sendable (String) -> Void)? = nil,
+        onLevel: @escaping @Sendable (Float) -> Void
+    ) throws {
+        do { try start(writingTo: nil, processes: nil, clock: nil, onError: onError, onLevel: onLevel) }
         catch { stop(); throw error }
     }
 
@@ -208,7 +229,7 @@ final class SystemAudioTap {
         }
         for (object, selector, scope) in watched {
             var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
-            try check(AudioObjectAddPropertyListenerBlock(object, &address, writeQueue, changed), "observe audio format")
+            try check(AudioObjectAddPropertyListenerBlock(object, &address, listenerQueue, changed), "observe audio format")
             listeners.append((object, address, changed))
         }
         guard try configurationMatches(input: input, streams: streams, output: output.id, rate: rate) else {
@@ -235,24 +256,41 @@ final class SystemAudioTap {
     }
 
     func stop() {
+        let hadResources = readiness != nil || !listeners.isEmpty || ioProcID != nil
+            || aggregateID != kAudioObjectUnknown || tapID != kAudioObjectUnknown
         readiness?.value = false
+        readiness = nil
         for (object, originalAddress, block) in listeners {
             var address = originalAddress
-            AudioObjectRemovePropertyListenerBlock(object, &address, writeQueue, block)
+            AudioObjectRemovePropertyListenerBlock(object, &address, listenerQueue, block)
         }
         listeners.removeAll()
+        if hadResources {
+            // Wait for any in-flight property-listener check before destroying HAL objects.
+            syncIfNotOn(listenerQueue, key: Self.listenerQueueKey) {}
+        }
         if let ioProcID, aggregateID != kAudioObjectUnknown {
             AudioDeviceStop(aggregateID, ioProcID)
             AudioDeviceDestroyIOProcID(aggregateID, ioProcID)
         }
         ioProcID = nil
-        // Ensure pending writes land before the file is closed.
-        writeQueue.sync {
-            self.audioFile = nil
-            self.timelineWriter?.finish()
-            self.timelineWriter = nil
+        if hadResources {
+            // Ensure pending writes land before the file is closed.
+            syncIfNotOn(writeQueue, key: Self.writeQueueKey) {
+                self.audioFile = nil
+                self.timelineWriter?.finish()
+                self.timelineWriter = nil
+            }
         }
         cleanup()
+    }
+
+    private func syncIfNotOn(_ queue: DispatchQueue, key: DispatchSpecificKey<UInt8>, _ body: () -> Void) {
+        if DispatchQueue.getSpecific(key: key) != nil {
+            body()
+        } else {
+            queue.sync(execute: body)
+        }
     }
 
     /// Refresh only the selected application's process list when helpers start or restart.
@@ -269,9 +307,16 @@ final class SystemAudioTap {
     }
 
     private func report(_ error: Error, onError: (@Sendable (String) -> Void)?) {
-        guard firstWriteError.isEmpty else { return }
-        firstWriteError = error.localizedDescription
-        onError?(error.localizedDescription)
+        let message = error.localizedDescription
+        let shouldNotify: Bool = {
+            errorLock.lock(); defer { errorLock.unlock() }
+            guard _firstWriteError.isEmpty else { return false }
+            _firstWriteError = message
+            return true
+        }()
+        if shouldNotify {
+            onError?(message)
+        }
     }
 
     private func cleanup() {
@@ -303,12 +348,15 @@ final class SystemAudioTap {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var uid: CFString = "" as CFString
-        var size = UInt32(MemoryLayout<CFString>.size)
-        try withUnsafeMutablePointer(to: &uid) { pointer in
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        try withUnsafeMutablePointer(to: &value) { pointer in
             try check(AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, pointer), "read output device UID")
         }
-        return (deviceID, uid as String)
+        guard let uid = value?.takeRetainedValue() as String? else {
+            throw TapError.osStatus("read output device UID", kAudioHardwareBadDeviceError)
+        }
+        return (deviceID, uid)
     }
 
     private func nominalRate(of device: AudioObjectID) throws -> Float64 {
@@ -430,13 +478,30 @@ final class AtomicBool: @unchecked Sendable {
 }
 
 extension AVAudioPCMBuffer {
-    /// RMS of channel 0, mapped into 0…1 for level meters.
+    /// RMS across all channels, mapped into 0…1 for level meters.
     var rmsLevel: Float {
         guard let data = floatChannelData, frameLength > 0 else { return 0 }
-        let samples = data[0]
+        let frames = Int(frameLength)
+        let channels = Int(format.channelCount)
+        guard channels > 0 else { return 0 }
         var sum: Float = 0
-        for i in 0..<Int(frameLength) { sum += samples[i] * samples[i] }
-        let rms = sqrtf(sum / Float(frameLength))
+        if format.isInterleaved {
+            let samples = data[0]
+            let total = frames * channels
+            for i in 0..<total {
+                let sample = samples[i]
+                sum += sample * sample
+            }
+        } else {
+            for channel in 0..<channels {
+                let samples = data[channel]
+                for i in 0..<frames {
+                    let sample = samples[i]
+                    sum += sample * sample
+                }
+            }
+        }
+        let rms = sqrtf(sum / Float(frames * channels))
         // Perceptual-ish curve: -50 dB → 0, 0 dB → 1.
         let db = 20 * log10f(max(rms, 1e-6))
         return max(0, min(1, (db + 50) / 50))
