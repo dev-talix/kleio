@@ -1236,10 +1236,17 @@ struct PlayerBar: View {
         .background(.bar)
         .task(id: document.id) {
             waveformSamples = []
-            let urls = document.tracks.map {
-                library.folder(for: document.id).appendingPathComponent($0.fileName)
+            let folder = library.folder(for: document.id)
+            let tracks = document.tracks.map {
+                WaveformSampler.Track(
+                    url: folder.appendingPathComponent($0.fileName),
+                    startOffset: $0.startOffset ?? 0
+                )
             }
-            waveformSamples = await WaveformSampler.samples(for: urls)
+            let totalDuration: TimeInterval? = document.duration > 0 ? document.duration : nil
+            let samples = await WaveformSampler.samples(for: tracks, totalDuration: totalDuration)
+            guard !Task.isCancelled else { return }
+            waveformSamples = samples
         }
     }
 
