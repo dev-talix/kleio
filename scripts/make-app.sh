@@ -37,18 +37,63 @@ if [[ ! "$BUILD_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
     exit 1
 fi
 
-swift build -c release --disable-automatic-resolution --product Kleio
-BUILD_BIN_DIR="$(swift build -c release --disable-automatic-resolution --show-bin-path)"
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP_BASE="${TMP_BASE%/}"
+APP="build/Kleio.app"
+PACKAGE_STAGE=""
+PACKAGE_BACKUP=""
+PACKAGE_SWAPPED=false
+WARM_DIR=""
+INSTALL_STAGE=""
+INSTALL_BACKUP=""
+INSTALL_SWAPPED=false
+
+restore_previous_apps() {
+    if [ -n "${INSTALL_BACKUP:-}" ]; then
+        local name
+        for name in Scribe Kleio; do
+            if [ -e "$INSTALL_BACKUP/$name.app" ] && [ ! -e "/Applications/$name.app" ]; then
+                mv "$INSTALL_BACKUP/$name.app" "/Applications/$name.app" || true
+            fi
+        done
+        echo "Installation failed. Previous apps are preserved in $INSTALL_BACKUP or /Applications." >&2
+    fi
+}
+
+cleanup() {
+    local result=$?
+    if [ "$result" -ne 0 ]; then
+        if ! $PACKAGE_SWAPPED && [ -n "${PACKAGE_BACKUP:-}" ] && [ -e "$PACKAGE_BACKUP/Kleio.app" ] && [ ! -e "$APP" ]; then
+            mv "$PACKAGE_BACKUP/Kleio.app" "$APP" || true
+            rmdir "$PACKAGE_BACKUP" 2>/dev/null || true
+        fi
+        if ! $INSTALL_SWAPPED; then
+            restore_previous_apps
+        fi
+    fi
+    if [ -n "${WARM_DIR:-}" ] && [ -d "$WARM_DIR" ]; then
+        case "$WARM_DIR" in
+            "$TMP_BASE"/kleio-warm.*) /bin/rm -rf -- "$WARM_DIR" ;;
+        esac
+    fi
+    if [ -n "${PACKAGE_STAGE:-}" ] && [ -d "$PACKAGE_STAGE" ]; then
+        case "$PACKAGE_STAGE" in
+            build/.kleio-package.*) /bin/rm -rf -- "$PACKAGE_STAGE" ;;
+        esac
+    fi
+    if [ -n "${INSTALL_STAGE:-}" ] && [ -d "$INSTALL_STAGE" ]; then
+        case "$INSTALL_STAGE" in
+            /Applications/.kleio-install.*) /bin/rm -rf -- "$INSTALL_STAGE" ;;
+        esac
+    fi
+}
+trap cleanup EXIT
+
+swift build -c release --arch arm64 --disable-automatic-resolution --product Kleio
+BUILD_BIN_DIR="$(swift build -c release --arch arm64 --disable-automatic-resolution --show-bin-path)"
 mkdir -p build/app-backups
 PACKAGE_STAGE="$(mktemp -d build/.kleio-package.XXXXXX)"
 STAGED_APP="$PACKAGE_STAGE/Kleio.app"
-APP="build/Kleio.app"
-cleanup_package_stage() {
-    if [ -n "${PACKAGE_STAGE:-}" ] && [ -d "$PACKAGE_STAGE" ]; then
-        /bin/rm -rf -- "$PACKAGE_STAGE"
-    fi
-}
-trap cleanup_package_stage EXIT
 mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources"
 cp "$BUILD_BIN_DIR/Kleio" "$STAGED_APP/Contents/MacOS/Kleio"
 cp Resources/Info.plist "$STAGED_APP/Contents/Info.plist"
@@ -76,12 +121,36 @@ EXPECTED_SIGNER=""
 if [ -n "${KLEIO_RELEASE_IDENTITY:-}" ]; then
     # Set by scripts/release.sh: Developer ID, hardened runtime, and a secure timestamp for notarization.
     [ "$SOURCE_TREE_STATE" = "clean" ] || { echo "Release builds need a clean checkout." >&2; exit 1; }
-    EXPECTED_SIGNER="$(awk -F'"' -v id="$KLEIO_RELEASE_IDENTITY" 'index($0, id) {print $2; exit}' <<< "$AVAILABLE_IDENTITIES")"
-    [ -n "$EXPECTED_SIGNER" ] || { echo "Signing identity $KLEIO_RELEASE_IDENTITY is unavailable." >&2; exit 1; }
-    codesign --force --sign "$KLEIO_RELEASE_IDENTITY" --identifier app.talix.scribe \
+    MATCHED_IDENTITIES="$(KLEIO_MATCH_ID="$KLEIO_RELEASE_IDENTITY" awk '
+        /^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"/ {
+            id = ENVIRON["KLEIO_MATCH_ID"]
+            hash = toupper($2)
+            line = $0
+            sub(/^[^"]*"/, "", line)
+            sub(/".*$/, "", line)
+            name = line
+            if (hash == toupper(id) || name == id) {
+                if (!seen[hash]++) {
+                    print hash "\t" name
+                }
+            }
+        }
+    ' <<< "$AVAILABLE_IDENTITIES")"
+    MATCH_COUNT="$(printf '%s\n' "$MATCHED_IDENTITIES" | sed '/^$/d' | wc -l | tr -d ' ')"
+    if [ "$MATCH_COUNT" -eq 0 ]; then
+        echo "Signing identity $KLEIO_RELEASE_IDENTITY is unavailable." >&2
+        exit 1
+    elif [ "$MATCH_COUNT" -gt 1 ]; then
+        echo "Signing identity $KLEIO_RELEASE_IDENTITY matches multiple certificates; specify its 40-character SHA-1 hash." >&2
+        exit 1
+    fi
+    RELEASE_SIGN_HASH="${MATCHED_IDENTITIES%%$'\t'*}"
+    EXPECTED_SIGNER="${MATCHED_IDENTITIES#*$'\t'}"
+    codesign --force --sign "$RELEASE_SIGN_HASH" --identifier app.talix.scribe \
         --options runtime --timestamp --entitlements Resources/Kleio.entitlements "$STAGED_APP"
 elif /usr/bin/grep -Fq "\"$SIGN_ID\"" <<< "$AVAILABLE_IDENTITIES"; then
-    codesign --force --sign "$SIGN_ID" --identifier app.talix.scribe "$STAGED_APP"
+    codesign --force --sign "$SIGN_ID" --identifier app.talix.scribe \
+        --options runtime --entitlements Resources/Kleio.entitlements "$STAGED_APP"
     EXPECTED_SIGNER="$SIGN_ID"
 else
     echo "Signing identity unavailable; creating a development build."
@@ -89,26 +158,40 @@ else
         -r='designated => identifier "app.talix.scribe"' "$STAGED_APP"
 fi
 codesign --verify --deep --strict "$STAGED_APP"
-KLEIO_EXPECTED_SIGNING_IDENTITY="$EXPECTED_SIGNER" ./scripts/verify-app.sh "$STAGED_APP"
+if [ -n "${KLEIO_RELEASE_IDENTITY:-}" ]; then
+    KLEIO_EXPECTED_SIGNING_IDENTITY="$EXPECTED_SIGNER" ./scripts/verify-app.sh --strict "$STAGED_APP"
+else
+    KLEIO_EXPECTED_SIGNING_IDENTITY="$EXPECTED_SIGNER" ./scripts/verify-app.sh "$STAGED_APP"
+fi
 
 if $PREWARM; then
-    WARM_AIFF="$(mktemp -t kleio-warm).aiff"
+    WARM_DIR="$(mktemp -d "$TMP_BASE/kleio-warm.XXXXXX")"
+    WARM_AIFF="$WARM_DIR/warm.aiff"
     if say -o "$WARM_AIFF" "A local transcription test." && \
        "$STAGED_APP/Contents/MacOS/Kleio" --transcribe "$WARM_AIFF"; then
         echo "Model cache warmed."
     else
         echo "Model pre-warm failed; the application remains available."
     fi
-    rm -f "$WARM_AIFF"
+    /bin/rm -rf -- "$WARM_DIR"
+    WARM_DIR=""
 fi
 
 if [ -e "$APP" ]; then
     PACKAGE_BACKUP="$(mktemp -d build/app-backups/package.XXXXXX)"
     mv "$APP" "$PACKAGE_BACKUP/Kleio.app"
 fi
-mv "$STAGED_APP" "$APP"
+if ! mv "$STAGED_APP" "$APP"; then
+    if [ -n "$PACKAGE_BACKUP" ] && [ -e "$PACKAGE_BACKUP/Kleio.app" ] && [ ! -e "$APP" ]; then
+        mv "$PACKAGE_BACKUP/Kleio.app" "$APP" || true
+        rmdir "$PACKAGE_BACKUP" 2>/dev/null || true
+    fi
+    echo "Failed to move staged app into $APP." >&2
+    exit 1
+fi
+PACKAGE_SWAPPED=true
 rmdir "$PACKAGE_STAGE"
-trap - EXIT
+PACKAGE_STAGE=""
 echo "Built $APP ($MARKETING_VERSION, build $BUILD_VERSION, $SOURCE_REVISION $SOURCE_TREE_STATE)"
 
 if $INSTALL; then
@@ -146,26 +229,15 @@ if apps.contains(where: { !$0.isTerminated }) {
 SWIFT
 
     INSTALL_BACKUP="$(mktemp -d "$(pwd)/build/app-backups/install.XXXXXX")"
-    restore_previous_apps() {
-        local result=$?
-        if [ "$result" -ne 0 ]; then
-            for name in Scribe Kleio; do
-                if [ -e "$INSTALL_BACKUP/$name.app" ] && [ ! -e "/Applications/$name.app" ]; then
-                    mv "$INSTALL_BACKUP/$name.app" "/Applications/$name.app"
-                fi
-            done
-            echo "Installation failed. Previous apps are preserved in $INSTALL_BACKUP or /Applications." >&2
-        fi
-    }
-    trap restore_previous_apps EXIT
     for name in Scribe Kleio; do
         if [ -e "/Applications/$name.app" ]; then
             mv "/Applications/$name.app" "$INSTALL_BACKUP/$name.app"
         fi
     done
     mv "$INSTALL_STAGE/Kleio.app" /Applications/Kleio.app
-    trap - EXIT
+    INSTALL_SWAPPED=true
     rmdir "$INSTALL_STAGE"
+    INSTALL_STAGE=""
     open /Applications/Kleio.app
     echo "Installed /Applications/Kleio.app. Previous apps: $INSTALL_BACKUP"
 fi
