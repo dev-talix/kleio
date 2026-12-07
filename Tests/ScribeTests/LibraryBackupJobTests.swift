@@ -56,19 +56,23 @@ final class LibraryBackupJobTests: XCTestCase {
         XCTAssertNil(jobs.message)
         XCTAssertEqual(jobs.error, "Fixture disk is unavailable.")
         XCTAssertFalse(jobs.isWorking)
+        // A later quit attempt should not stay blocked by the already-finished error.
+        let retryQuit = await jobs.prepareToQuit()
+        XCTAssertTrue(retryQuit)
     }
 
-    func testQuitReportsBackupFailureThatFinishedWhileOtherWorkWasDraining() async throws {
+    func testStaleBackupErrorDoesNotBlockQuit() async throws {
         let jobs = LibraryBackupJobs(create: { _, _, _ in
-            throw LibraryBackup.BackupError.message("Fixture backup failed before quit reached it.")
+            throw LibraryBackup.BackupError.message("Fixture backup failed earlier.")
         })
         jobs.backUp(support: unusedURL, preferences: [:], to: unusedURL)
         try await waitFor { !jobs.isWorking }
+        XCTAssertEqual(jobs.error, "Fixture backup failed earlier.")
         let finished = await jobs.prepareToQuit()
-        XCTAssertFalse(finished)
+        XCTAssertTrue(finished)
+        XCTAssertEqual(jobs.error, "Fixture backup failed earlier.")
         jobs.dismissError()
-        let acknowledged = await jobs.prepareToQuit()
-        XCTAssertTrue(acknowledged)
+        XCTAssertNil(jobs.error)
     }
 
     func testRestoreRechecksAvailabilityAndHonorsCancelledConfirmation() async throws {

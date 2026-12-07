@@ -21,8 +21,17 @@ final class Importer: ObservableObject {
         try await Task.detached(priority: .userInitiated) {
             let accessed = source.startAccessingSecurityScopedResource()
             defer { if accessed { source.stopAccessingSecurityScopedResource() } }
+            let resolvedSource = source.resolvingSymlinksInPath()
+            let values = try resolvedSource.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                throw NSError(
+                    domain: "app.talix.scribe.importer",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Only regular audio or video files can be imported."]
+                )
+            }
             try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try FileManager.default.copyItem(at: source, to: destination)
+            try FileManager.default.copyItem(at: resolvedSource, to: destination)
             return audioDuration(of: destination)
         }.value
     }) {

@@ -175,6 +175,59 @@ final class ImporterTests: XCTestCase {
         XCTAssertNil(queue.currentDocumentID)
     }
 
+    func testImportingSymlinkCopiesTargetRegularFileAndAllowsBackup() async throws {
+        let supportRoot = FileManager.default.temporaryDirectory.appendingPathComponent("kleio-importer-support-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: supportRoot) }
+        let library = LibraryStore(baseURL: supportRoot.appendingPathComponent("library"))
+        let queue = makeQueue(library: library)
+
+        let targetURL = sourceRoot.appendingPathComponent("real-meeting.wav")
+        try writeAudio(to: targetURL)
+        let symlinkURL = sourceRoot.appendingPathComponent("linked-meeting.wav")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: targetURL)
+
+        let ids = await Importer().importFiles([symlinkURL], library: library, queue: queue)
+        XCTAssertEqual(ids.count, 1)
+        let id = try XCTUnwrap(ids.first)
+        try await waitFor { !queue.isBusy }
+
+        let copiedMedia = library.folder(for: id).appendingPathComponent("audio.wav")
+        let values = try copiedMedia.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        XCTAssertEqual(values.isRegularFile, true)
+        XCTAssertNotEqual(values.isSymbolicLink, true)
+
+        // Removing the original target and symlink must leave the imported media intact and backupable.
+        try FileManager.default.removeItem(at: symlinkURL)
+        try FileManager.default.removeItem(at: targetURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copiedMedia.path))
+
+        let backupURL = FileManager.default.temporaryDirectory.appendingPathComponent("kleio-symlink-backup-\(UUID().uuidString).kleiobackup")
+        defer { try? FileManager.default.removeItem(at: backupURL) }
+        let manifest = try LibraryBackup.create(support: supportRoot, preferences: [:], at: backupURL)
+        XCTAssertEqual(manifest.recordingCount, 1)
+        XCTAssertEqual(try LibraryBackup.inspect(backupURL).entries, manifest.entries)
+    }
+
+    func testImportingDirectoryOrBrokenSymlinkFailsCleanly() async throws {
+        let library = LibraryStore(baseURL: libraryRoot)
+        let queue = makeQueue(library: library)
+
+        let fakeAudioDir = sourceRoot.appendingPathComponent("folder.wav")
+        try FileManager.default.createDirectory(at: fakeAudioDir, withIntermediateDirectories: true)
+        let dirSymlink = sourceRoot.appendingPathComponent("dir-link.wav")
+        try FileManager.default.createSymbolicLink(at: dirSymlink, withDestinationURL: fakeAudioDir)
+        let brokenSymlink = sourceRoot.appendingPathComponent("broken-link.wav")
+        try FileManager.default.createSymbolicLink(at: brokenSymlink, withDestinationURL: sourceRoot.appendingPathComponent("missing.wav"))
+
+        let importer = Importer()
+        let ids = await importer.importFiles([dirSymlink, brokenSymlink], library: library, queue: queue)
+        XCTAssertTrue(ids.isEmpty)
+        XCTAssertEqual(importer.errors.count, 2)
+        XCTAssertTrue(library.documents.isEmpty)
+        let remaining = (try? FileManager.default.contentsOfDirectory(at: libraryRoot, includingPropertiesForKeys: nil)) ?? []
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
     private func makeQueue(library: LibraryStore) -> TranscriptionQueue {
         let queue = TranscriptionQueue(
             transcriber: StubTranscriptionEngine(),
