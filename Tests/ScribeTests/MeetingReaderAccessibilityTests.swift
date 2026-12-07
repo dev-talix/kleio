@@ -110,33 +110,75 @@ final class MeetingReaderAccessibilityTests: XCTestCase {
         }
     }
 
-    func testContentExposureIsRequestedOncePerProcessOnlyForSlackAndTeamsCallDetection() {
+    func testContentExposureIsRequestedOncePerProcessForSlackAndTeamsInMuteSyncAndCallDetection() {
         let ax = ScriptedAccessibility()
         for (index, app) in [slack, teams, zoom, chrome].enumerated() {
             install(app, pid: pid_t(index + 1), windows: [window([])], in: ax)
         }
         let readers = [slack, teams, zoom, chrome].map { ($0, MeetingMuteReader(accessibility: ax)) }
-        for (app, reader) in readers { _ = reader.read(application: app) }
-        XCTAssertTrue(ax.writes.isEmpty, "Mute sync must not change other apps")
-
-        for _ in 0..<3 { for (app, reader) in readers { _ = reader.readCall(application: app) } }
+        for _ in 0..<2 { for (app, reader) in readers { _ = reader.read(application: app) } }
         XCTAssertEqual(ax.writes.map(\.processID), [1, 2])
         XCTAssertEqual(ax.writes.map(\.attribute), ["AXManualAccessibility", "AXEnhancedUserInterface"])
         XCTAssertEqual(ax.writes.map(\.value), [true, true])
 
+        // Subsequent call detection reads reuse the already-requested exposure.
+        for _ in 0..<3 { for (app, reader) in readers { _ = reader.readCall(application: app) } }
+        XCTAssertEqual(ax.writes.count, 2)
+
         // A relaunched app is a new process and is asked again.
         install(slack, pid: 11, windows: [window([])], in: ax)
-        _ = readers[0].1.readCall(application: slack)
+        _ = readers[0].1.read(application: slack)
         _ = readers[0].1.readCall(application: slack)
         XCTAssertEqual(ax.writes.last?.processID, 11)
         XCTAssertEqual(ax.writes.count, 3)
 
-        // Turning detection off clears only the Teams flag this reader turned on.
+        // Releasing clears only the Teams flag this reader turned on.
         for (_, reader) in readers { reader.releaseAccessibility() }
         XCTAssertEqual(ax.writes.count, 4)
         XCTAssertEqual(ax.writes.last?.processID, 2)
         XCTAssertEqual(ax.writes.last?.attribute, "AXEnhancedUserInterface")
         XCTAssertEqual(ax.writes.last?.value, false)
+    }
+
+    func testMuteMonitorExposesSlackAndTeamsAndRestoresTeamsFlagOnStop() {
+        final class Observations: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [MeetingMuteObservation] = []
+            var last: MeetingMuteObservation? { lock.lock(); defer { lock.unlock() }; return values.last }
+            func append(_ value: MeetingMuteObservation) { lock.lock(); defer { lock.unlock() }; values.append(value) }
+        }
+
+        let ax = ScriptedAccessibility()
+        install(teams, pid: 20, windows: [window([button("Leave"), button("Mute your microphone")])], in: ax)
+        let teamsReader = MeetingMuteReader(accessibility: ax)
+        let gate = MeetingMicrophoneGate(now: { ax.now })
+        let observed = Observations()
+        let teamsMonitor = MeetingMuteMonitor(application: teams, reader: teamsReader, gate: gate,
+                                              onUpdate: { observed.append($0) })
+        teamsMonitor.poll()
+        XCTAssertEqual(observed.last?.state, .unmuted)
+        XCTAssertEqual(ax.writes.map(\.processID), [20])
+        XCTAssertEqual(ax.writes.map(\.attribute), ["AXEnhancedUserInterface"])
+        XCTAssertEqual(ax.writes.map(\.value), [true])
+
+        teamsMonitor.stop()
+        XCTAssertEqual(ax.writes.count, 2)
+        XCTAssertEqual(ax.writes.last?.processID, 20)
+        XCTAssertEqual(ax.writes.last?.attribute, "AXEnhancedUserInterface")
+        XCTAssertEqual(ax.writes.last?.value, false)
+
+        // Slack's AXManualAccessibility is requested on mute-sync read and left alone on stop.
+        install(slack, pid: 10, windows: [window([button("Leave huddle"), button("Mute your microphone")])], in: ax)
+        let slackMonitor = MeetingMuteMonitor(application: slack, reader: MeetingMuteReader(accessibility: ax),
+                                              gate: gate, onUpdate: { observed.append($0) })
+        slackMonitor.poll()
+        XCTAssertEqual(observed.last?.state, .unmuted)
+        XCTAssertEqual(ax.writes.count, 3)
+        XCTAssertEqual(ax.writes.last?.processID, 10)
+        XCTAssertEqual(ax.writes.last?.attribute, "AXManualAccessibility")
+        XCTAssertEqual(ax.writes.last?.value, true)
+        slackMonitor.stop()
+        XCTAssertEqual(ax.writes.count, 3)
     }
 
     func testTeamsFlagSetBySomeoneElseIsLeftAlone() {

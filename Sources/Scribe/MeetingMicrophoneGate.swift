@@ -15,13 +15,20 @@ final class MeetingMicrophoneGate: @unchecked Sendable {
         let hostTime: TimeInterval
     }
 
+    private struct Observation {
+        let readStart: TimeInterval
+        let time: TimeInterval
+        let context: String
+        let hasPriorConfirmation: Bool
+    }
+
     static let maximumObservationGap: TimeInterval = 0.5
     static let bufferDelay: TimeInterval = 0.75
     private static let historyDuration: TimeInterval = 2
     private static let maximumEntries = 128
     private let lock = NSLock()
     private let now: () -> TimeInterval
-    private var previous: (time: TimeInterval, context: String)?
+    private var previous: Observation?
     private var latestObservation: TimeInterval?
     private var resetTime: TimeInterval = -.infinity
     private var intervals: [Range<TimeInterval>] = []
@@ -50,16 +57,25 @@ final class MeetingMicrophoneGate: @unchecked Sendable {
             previous = nil
             return
         }
+        var confirmedFromPrior = false
         if let previous, previous.context == contextID,
-           readStart > previous.time, time - previous.time <= Self.maximumObservationGap {
-            let interval = previous.time..<readStart
-            if let last = intervals.last, last.upperBound == interval.lowerBound {
-                intervals[intervals.count - 1] = last.lowerBound..<interval.upperBound
-            } else {
-                intervals.append(interval)
+           readStart >= previous.time, time - previous.readStart <= Self.maximumObservationGap {
+            // Once a prior unmuted observation precedes `previous.readStart` and this
+            // observation confirms unmuted after `previous.time`, bridge `previous`'s
+            // read window so polling latency does not inject periodic silence cutouts.
+            let lowerBound = previous.hasPriorConfirmation ? previous.readStart : previous.time
+            if readStart > lowerBound {
+                let interval = lowerBound..<readStart
+                if let last = intervals.last, last.upperBound == interval.lowerBound {
+                    intervals[intervals.count - 1] = last.lowerBound..<interval.upperBound
+                } else {
+                    intervals.append(interval)
+                }
             }
+            confirmedFromPrior = true
         }
-        previous = (time, contextID)
+        previous = Observation(readStart: readStart, time: time, context: contextID,
+                               hasPriorConfirmation: confirmedFromPrior)
         prune(at: current)
     }
 
@@ -86,8 +102,20 @@ final class MeetingMicrophoneGate: @unchecked Sendable {
         while !pending.isEmpty && (pendingDuration + duration > Self.bufferDelay || pending.count >= Self.maximumEntries) {
             output.append(removeFirst())
         }
-        if duration > Self.bufferDelay || hostTime > time || hostTime + duration <= time - Self.bufferDelay {
+        if duration > Self.bufferDelay || hostTime + duration <= time - Self.bufferDelay {
+            while let first = pending.first, first.hostTime <= hostTime {
+                output.append(removeFirst())
+            }
             output.append(filtered(buffer, hostTime: hostTime, allowAudio: hostTime <= time))
+        } else if hostTime > time {
+            if pending.isEmpty {
+                output.append(filtered(buffer, hostTime: hostTime, allowAudio: false))
+            } else if let silent = silentCopy(buffer) {
+                // Keep future-skewed buffers silent in queue order so they never
+                // jump ahead of pending speech in TimelineAudioWriter or drain it early.
+                pending.append(Output(buffer: silent, hostTime: time))
+                pendingDuration += duration
+            }
         } else if let copy = copy(buffer) {
             pending.append(Output(buffer: copy, hostTime: hostTime))
             pendingDuration += duration
@@ -104,13 +132,13 @@ final class MeetingMicrophoneGate: @unchecked Sendable {
     func hasFreshUnmutedObservation(at time: TimeInterval) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard let previous else { return false }
-        return time >= previous.time && time - previous.time <= Self.maximumObservationGap
+        return time >= previous.time && time - previous.readStart <= Self.maximumObservationGap
     }
 
     func level(of buffer: AVAudioPCMBuffer, at time: TimeInterval) -> Float {
         lock.lock(); defer { lock.unlock() }
         guard let previous, time >= previous.time,
-              time - previous.time <= Self.maximumObservationGap else { return 0 }
+              time - previous.readStart <= Self.maximumObservationGap else { return 0 }
         return MicAudioProcessing.level(of: buffer)
     }
 
@@ -141,9 +169,18 @@ final class MeetingMicrophoneGate: @unchecked Sendable {
         if intervals.count > Self.maximumEntries {
             intervals.removeFirst(intervals.count - Self.maximumEntries)
         }
-        if let previous, time - previous.time > Self.maximumObservationGap {
+        if let previous, time - previous.readStart > Self.maximumObservationGap {
             self.previous = nil
         }
+    }
+
+    private func silentCopy(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return nil }
+        copy.frameLength = buffer.frameLength
+        for entry in UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList) {
+            if let data = entry.mData { memset(data, 0, Int(entry.mDataByteSize)) }
+        }
+        return copy
     }
 
     private func copy(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
