@@ -241,9 +241,14 @@ struct ScribeDocument: Codable, Identifiable, Hashable {
 }
 
 extension TimeInterval {
+    private var nonNegativeFinite: TimeInterval {
+        isFinite && self > 0 ? self : 0
+    }
+
     /// "1:02:03" / "12:03" style clock string.
     var clockString: String {
-        let total = Int(self.rounded())
+        let rounded = nonNegativeFinite.rounded()
+        let total = rounded >= Double(Int.max) ? Int.max : Int(rounded)
         let h = total / 3600, m = (total % 3600) / 60, s = total % 60
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s)
                      : String(format: "%d:%02d", m, s)
@@ -251,7 +256,8 @@ extension TimeInterval {
 
     /// "00:01:02,345" SRT timestamp.
     var srtString: String {
-        let ms = Int((self * 1000).rounded())
+        let scaled = (nonNegativeFinite * 1000).rounded()
+        let ms = !scaled.isFinite || scaled >= Double(Int.max) ? Int.max : Int(scaled)
         return String(format: "%02d:%02d:%02d,%03d", ms / 3_600_000, (ms % 3_600_000) / 60_000, (ms % 60_000) / 1000, ms % 1000)
     }
 
