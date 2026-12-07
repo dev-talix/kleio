@@ -11,7 +11,7 @@ final class LibraryBackupJobs: ObservableObject {
     private let create: (URL, [String: Any], URL) async throws -> LibraryBackup.Manifest
     private let inspect: (URL) async throws -> LibraryBackup.Manifest
     private let schedule: (URL, URL) async throws -> Void
-    private var task: Task<Void, Never>?
+    private var task: Task<Bool, Never>?
 
     init(
         create: @escaping (URL, [String: Any], URL) async throws -> LibraryBackup.Manifest = { support, preferences, destination in
@@ -55,8 +55,8 @@ final class LibraryBackupJobs: ObservableObject {
     func dismissError() { error = nil }
 
     func prepareToQuit() async -> Bool {
-        await task?.value
-        return error == nil
+        guard let task else { return true }
+        return await task.value
     }
 
     private func start(_ operation: @escaping () async throws -> String?) {
@@ -66,8 +66,13 @@ final class LibraryBackupJobs: ObservableObject {
         error = nil
         task = Task {
             defer { self.task = nil; isWorking = false }
-            do { message = try await operation() }
-            catch { self.error = error.localizedDescription }
+            do {
+                message = try await operation()
+                return true
+            } catch {
+                self.error = error.localizedDescription
+                return false
+            }
         }
     }
 }

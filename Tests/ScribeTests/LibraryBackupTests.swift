@@ -248,4 +248,97 @@ extension LibraryBackupTests {
         XCTAssertGreaterThan(keys.count, 20)
         XCTAssertEqual(keys.subtracting(LibraryBackup.preferenceKeys).subtracting(excluded), [])
     }
+
+    func testDSStoreFilesInSourceAndBackupDoNotBreakCreateInspectOrRestore() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (source, doc) = try fixture(dir, title: "Finder touched")
+        let (target, _) = try fixture(dir, title: "Target")
+
+        // Finder metadata inside the live library should be ignored during backup creation.
+        try Data("finder-meta".utf8).write(to: source.appendingPathComponent("library/.DS_Store"))
+        try Data("finder-meta".utf8).write(to: source.appendingPathComponent("library/\(doc.id.uuidString)/.DS_Store"))
+
+        let backup = dir.appendingPathComponent("snapshot.kleiobackup")
+        let manifest = try LibraryBackup.create(support: source, preferences: ["language": "en"], at: backup)
+        XCTAssertFalse(manifest.entries.contains { $0.path.hasSuffix(".DS_Store") })
+
+        // Finder metadata added to an existing backup package should not break inspect or restore.
+        try Data("finder-root".utf8).write(to: backup.appendingPathComponent(".DS_Store"))
+        try Data("finder-data".utf8).write(to: backup.appendingPathComponent("data/.DS_Store"))
+        try Data("finder-lib".utf8).write(to: backup.appendingPathComponent("data/library/.DS_Store"))
+        try Data("finder-doc".utf8).write(to: backup.appendingPathComponent("data/library/\(doc.id.uuidString)/.DS_Store"))
+
+        XCTAssertEqual(try LibraryBackup.inspect(backup).recordingCount, 1)
+        let domain = "test.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        try LibraryBackup.restore(backup, support: target, defaults: defaults, domain: domain)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.appendingPathComponent("library/\(doc.id.uuidString)/document.json").path))
+
+        // Unexpected non-.DS_Store items must still be rejected.
+        let unexpected = backup.appendingPathComponent("unexpected.txt")
+        try Data("nope".utf8).write(to: unexpected)
+        XCTAssertThrowsError(try LibraryBackup.inspect(backup))
+        try FileManager.default.removeItem(at: unexpected)
+        XCTAssertNoThrow(try LibraryBackup.inspect(backup))
+
+        // A symlink masquerading as .DS_Store must still be rejected.
+        try FileManager.default.removeItem(at: backup.appendingPathComponent(".DS_Store"))
+        try FileManager.default.createSymbolicLink(at: backup.appendingPathComponent(".DS_Store"),
+                                                   withDestinationURL: backup.appendingPathComponent("backup.json"))
+        XCTAssertThrowsError(try LibraryBackup.inspect(backup))
+    }
+
+    func testRestoreSanitizesAutomaticExportSettingsOnDocuments() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (source, baseDoc) = try fixture(dir, title: "Auto-export doc")
+        let (target, _) = try fixture(dir, title: "Current")
+        let arbitraryDir = dir.appendingPathComponent("arbitrary-export-destination")
+
+        var doc = baseDoc
+        doc.automaticExportDirectory = arbitraryDir.path
+        doc.automaticExportFormats = [ExportFormat.txt.rawValue, ExportFormat.md.rawValue]
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(doc).write(to: source.appendingPathComponent("library/\(doc.id.uuidString)/document.json"))
+
+        let backup = dir.appendingPathComponent("snapshot.kleiobackup")
+        try LibraryBackup.create(support: source, preferences: [:], at: backup)
+        let domain = "test.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        try LibraryBackup.restore(backup, support: target, defaults: defaults, domain: domain)
+
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        let restored = try decoder.decode(
+            ScribeDocument.self,
+            from: Data(contentsOf: target.appendingPathComponent("library/\(doc.id.uuidString)/document.json"))
+        )
+        XCTAssertNil(restored.automaticExportDirectory)
+        XCTAssertNil(restored.automaticExportFormats)
+        XCTAssertEqual(restored.title, "Auto-export doc")
+        try Exporter.exportAutomaticallyIfNeeded(restored)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: arbitraryDir.path))
+    }
+
+    func testFailedRestoreOnLaunchExplainsCancellationAndDoesNotLoopNextLaunch() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (source, _) = try fixture(dir, title: "Source")
+        let (target, _) = try fixture(dir, title: "Target")
+        let backup = dir.appendingPathComponent("snapshot.kleiobackup")
+        try LibraryBackup.create(support: source, preferences: [:], at: backup)
+        try LibraryBackup.scheduleRestore(backup, support: target)
+        try FileManager.default.removeItem(at: backup)
+
+        let domain = "test.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        XCTAssertThrowsError(try LibraryBackup.restoreOnLaunch(support: target, defaults: defaults, domain: domain)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("Settings → Library & Backup"), error.localizedDescription)
+        }
+        // Pending request was consumed, so the next launch opens normally.
+        XCTAssertNoThrow(try LibraryBackup.restoreOnLaunch(support: target, defaults: defaults, domain: domain))
+    }
 }

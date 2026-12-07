@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 
 /// A verified local snapshot. Restore runs before any library or background jobs open.
 enum LibraryBackup {
@@ -34,6 +35,18 @@ enum LibraryBackup {
         var recordingCount: Int { entries.filter { $0.path.hasSuffix("/document.json") }.count }
         var totalBytes: Int64 { entries.reduce(0) { $0 + $1.bytes } }
     }
+    private struct FileFingerprint: Equatable {
+        let relativePath: String
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let inode: UInt64
+        let device: Int32
+    }
+    private struct SourceSnapshot: Equatable {
+        let directories: [String]
+        let files: [FileFingerprint]
+    }
     private struct RestoreJournal: Codable {
         let stageName: String
         let previousName: String
@@ -55,29 +68,47 @@ enum LibraryBackup {
         guard !fm.fileExists(atPath: destination.path), !isInside(destination, support) else {
             throw BackupError.message("Choose a new backup folder outside Kleio's data folder.")
         }
-        let before = try sourceEntries(support)
+        let before = try snapshotSource(support)
         let stage = destination.deletingLastPathComponent().appendingPathComponent(".kleio-backup-\(UUID().uuidString)")
-        try fm.createDirectory(at: stage.appendingPathComponent("data"), withIntermediateDirectories: true,
+        let stageData = stage.appendingPathComponent("data")
+        try fm.createDirectory(at: stageData, withIntermediateDirectories: true,
                                attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: stage) }
-        for name in itemNames where fm.fileExists(atPath: support.appendingPathComponent(name).path) {
-            try fm.copyItem(at: support.appendingPathComponent(name), to: stage.appendingPathComponent("data/\(name)"))
+        for dir in before.directories {
+            try fm.createDirectory(at: stageData.appendingPathComponent(dir), withIntermediateDirectories: true)
         }
-        try writePreferences(preferences, to: stage.appendingPathComponent("preferences.plist"))
-        let copied = try sourceEntries(stage.appendingPathComponent("data"))
-        guard before == copied, before == (try sourceEntries(support)) else {
+        var copiedEntries: [Entry] = []
+        copiedEntries.reserveCapacity(before.files.count + 1)
+        for file in before.files {
+            let entry = try streamCopyAndHash(
+                from: support.appendingPathComponent(file.relativePath),
+                expected: file,
+                to: stageData.appendingPathComponent(file.relativePath)
+            )
+            copiedEntries.append(entry)
+        }
+        let prefsData = try writePreferences(preferences, to: stage.appendingPathComponent("preferences.plist"))
+        let prefsHash = SHA256.hash(data: prefsData).map { String(format: "%02x", $0) }.joined()
+        copiedEntries.append(Entry(path: "preferences.plist", bytes: Int64(prefsData.count), sha256: prefsHash))
+        let after = try snapshotSource(support)
+        guard before == after else {
             throw BackupError.message("The library changed during backup. Try again after recording and edits finish.")
         }
-        let manifest = try seal(stage)
-        _ = try inspect(stage)
+        let manifest = try seal(stage, entries: copiedEntries)
+        _ = try inspect(stage, verifyHashes: false)
         try fm.moveItem(at: stage, to: destination)
         return manifest
     }
 
     static func inspect(_ backup: URL) throws -> Manifest {
+        try inspect(backup, verifyHashes: true)
+    }
+
+    private static func inspect(_ backup: URL, verifyHashes: Bool) throws -> Manifest {
         let fm = FileManager.default
         try requireDirectory(backup)
         let rootItems = try fm.contentsOfDirectory(at: backup, includingPropertiesForKeys: nil)
+            .filter { !(try isIgnoredMetadata($0)) }
         guard rootItems.allSatisfy({ ["backup.json", "data", "preferences.plist"].contains($0.lastPathComponent) }) else {
             throw BackupError.message("The backup contains unexpected items.")
         }
@@ -88,14 +119,24 @@ enum LibraryBackup {
             throw BackupError.message("This backup format is unsupported or its file list is invalid.")
         }
         let expected = manifest.entries.sorted { $0.path < $1.path }
-        let actual = try payloadEntries(backup)
-        guard expected == actual else {
-            throw BackupError.message("The backup is incomplete or a file has changed. Your current library has not been replaced.")
+        if verifyHashes {
+            let actual = try payloadEntries(backup)
+            guard expected == actual else {
+                throw BackupError.message("The backup is incomplete or a file has changed. Your current library has not been replaced.")
+            }
+        } else {
+            let data = backup.appendingPathComponent("data")
+            try requireDirectory(data)
+            let children = try fm.contentsOfDirectory(at: data, includingPropertiesForKeys: nil)
+                .filter { !(try isIgnoredMetadata($0)) }
+            guard children.allSatisfy({ itemNames.contains($0.lastPathComponent) }) else {
+                throw BackupError.message("The backup contains unsupported library items.")
+            }
         }
         _ = try readPreferences(backup.appendingPathComponent("preferences.plist"))
         let library = backup.appendingPathComponent("data/library")
         if fm.fileExists(atPath: library.path) { try requireDirectory(library) }
-        for entry in actual where entry.path.hasSuffix("/document.json") {
+        for entry in expected where entry.path.hasSuffix("/document.json") {
             let url = backup.appendingPathComponent(entry.path)
             let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
             let doc = try decoder.decode(ScribeDocument.self, from: Data(contentsOf: url))
@@ -142,6 +183,7 @@ enum LibraryBackup {
         try fm.copyItem(at: backup, to: stage)
         defer { try? fm.removeItem(at: stage) }
         _ = try inspect(stage)
+        try sanitizeRestoredDocuments(in: stage)
         try fm.createDirectory(at: previous.appendingPathComponent("data"), withIntermediateDirectories: true,
                                attributes: [.posixPermissions: 0o700])
         try writePreferences(defaults.persistentDomain(forName: domain) ?? [:], to: previous.appendingPathComponent("preferences.plist"))
@@ -219,26 +261,166 @@ enum LibraryBackup {
         let path = try String(contentsOf: request, encoding: .utf8)
         // Consume first so a failed validation cannot trap the next launch in a restore loop.
         try FileManager.default.removeItem(at: request)
-        _ = try restore(URL(fileURLWithPath: path), support: support, defaults: defaults, domain: domain)
+        do {
+            _ = try restore(URL(fileURLWithPath: path), support: support, defaults: defaults, domain: domain)
+        } catch {
+            if FileManager.default.fileExists(atPath: support.appendingPathComponent(".restore-journal.json").path) {
+                throw error
+            }
+            throw BackupError.message("\(error.localizedDescription) The pending restore was cancelled so Kleio can open normally next time; re-select the backup in Settings → Library & Backup to try again.")
+        }
     }
 
-    private static func seal(_ backup: URL) throws -> Manifest {
-        let manifest = Manifest(createdAt: Date(), entries: try payloadEntries(backup))
+    private static func seal(_ backup: URL, entries: [Entry]? = nil) throws -> Manifest {
+        let resolvedEntries = try entries ?? payloadEntries(backup)
+        let manifest = Manifest(createdAt: Date(), entries: resolvedEntries.sorted { $0.path < $1.path })
         try JSONEncoder().encode(manifest).write(to: backup.appendingPathComponent("backup.json"), options: .atomic)
         return manifest
     }
-    private static func sourceEntries(_ support: URL) throws -> [Entry] {
-        var result: [Entry] = []
+    private static func snapshotSource(_ support: URL) throws -> SourceSnapshot {
+        let rootComponents = support.resolvingSymlinksInPath().pathComponents
+        var directories: [String] = []
+        var files: [FileFingerprint] = []
         for name in itemNames {
             let url = support.appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: url.path) { result += try entries(url, relativeTo: support) }
+            var st = stat()
+            if Darwin.lstat(url.path, &st) != 0 {
+                if errno == ENOENT { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            try collectSnapshot(url, rootComponents: rootComponents, directories: &directories, files: &files)
         }
-        return result.sorted { $0.path < $1.path }
+        return SourceSnapshot(directories: directories.sorted(), files: files.sorted { $0.relativePath < $1.relativePath })
+    }
+    private static func collectSnapshot(_ url: URL, rootComponents: [String], directories: inout [String], files: inout [FileFingerprint]) throws {
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0 else {
+            if errno == ENOENT {
+                throw BackupError.message("The library changed during backup. Try again after recording and edits finish.")
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let kind = st.st_mode & S_IFMT
+        guard kind != S_IFLNK else { throw BackupError.message("Backups cannot contain symbolic links.") }
+        if url.lastPathComponent == ".DS_Store", kind == S_IFREG { return }
+        let fileComponents = url.resolvingSymlinksInPath().pathComponents
+        guard fileComponents.starts(with: rootComponents) else { throw BackupError.message("A backup file is outside the library.") }
+        let relativePath = fileComponents.dropFirst(rootComponents.count).joined(separator: "/")
+        if kind == S_IFDIR {
+            directories.append(relativePath)
+            for child in try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
+                try collectSnapshot(child, rootComponents: rootComponents, directories: &directories, files: &files)
+            }
+            return
+        }
+        guard kind == S_IFREG else { throw BackupError.message("A backup file is missing or is not a regular file.") }
+        files.append(FileFingerprint(
+            relativePath: relativePath,
+            size: Int64(st.st_size),
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            inode: st.st_ino,
+            device: st.st_dev
+        ))
+    }
+    private static func streamCopyAndHash(from source: URL, expected: FileFingerprint, to destination: URL) throws -> Entry {
+        let srcFD = Darwin.open(source.path, O_RDONLY | O_NOFOLLOW)
+        if srcFD < 0 {
+            let code = errno
+            if code == ELOOP { throw BackupError.message("Backups cannot contain symbolic links.") }
+            if code == ENOENT { throw BackupError.message("The library changed during backup. Try again after recording and edits finish.") }
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        defer { _ = Darwin.close(srcFD) }
+
+        var st = stat()
+        guard Darwin.fstat(srcFD, &st) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw BackupError.message("A backup file is missing or is not a regular file.")
+        }
+        guard st.st_ino == expected.inode, st.st_dev == expected.device, Int64(st.st_size) == expected.size else {
+            throw BackupError.message("The library changed during backup. Try again after recording and edits finish.")
+        }
+
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let mode = mode_t((st.st_mode & 0o666) | 0o600)
+        let dstFD = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_EXCL, mode)
+        if dstFD < 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var dstClosed = false
+        defer { if !dstClosed { _ = Darwin.close(dstFD) } }
+
+        let chunkSize = 1_048_576
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 16)
+        defer { buffer.deallocate() }
+
+        var hash = SHA256()
+        var totalBytes: Int64 = 0
+        while true {
+            let bytesRead = Darwin.read(srcFD, buffer, chunkSize)
+            if bytesRead < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if bytesRead == 0 { break }
+            hash.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: bytesRead))
+            var offset = 0
+            while offset < bytesRead {
+                let written = Darwin.write(dstFD, buffer.advanced(by: offset), bytesRead - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                offset += written
+            }
+            totalBytes += Int64(bytesRead)
+        }
+        dstClosed = true
+        guard Darwin.close(dstFD) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard totalBytes == expected.size else {
+            throw BackupError.message("The library changed during backup. Try again after recording and edits finish.")
+        }
+        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        return Entry(path: "data/\(expected.relativePath)", bytes: totalBytes, sha256: digest)
+    }
+    private static func sanitizeRestoredDocuments(in stage: URL) throws {
+        let fm = FileManager.default
+        let library = stage.appendingPathComponent("data/library")
+        guard fm.fileExists(atPath: library.path) else { return }
+        let folders = try fm.contentsOfDirectory(at: library, includingPropertiesForKeys: nil)
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        for folder in folders {
+            if try isIgnoredMetadata(folder) { continue }
+            let docURL = folder.appendingPathComponent("document.json")
+            guard fm.fileExists(atPath: docURL.path) else { continue }
+            var doc = try decoder.decode(ScribeDocument.self, from: Data(contentsOf: docURL))
+            guard doc.automaticExportDirectory != nil || doc.automaticExportFormats != nil else { continue }
+            doc.automaticExportDirectory = nil
+            doc.automaticExportFormats = nil
+            try encoder.encode(doc).write(to: docURL, options: .atomic)
+        }
+    }
+    private static func isIgnoredMetadata(_ url: URL) throws -> Bool {
+        guard url.lastPathComponent == ".DS_Store" else { return false }
+        let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+        guard values.isSymbolicLink != true else {
+            throw BackupError.message("Backups cannot contain symbolic links.")
+        }
+        return values.isRegularFile == true
     }
     private static func payloadEntries(_ backup: URL) throws -> [Entry] {
         let data = backup.appendingPathComponent("data")
         try requireDirectory(data)
         let children = try FileManager.default.contentsOfDirectory(at: data, includingPropertiesForKeys: nil)
+            .filter { !(try isIgnoredMetadata($0)) }
         guard children.allSatisfy({ itemNames.contains($0.lastPathComponent) }) else { throw BackupError.message("The backup contains unsupported library items.") }
         return try (entries(data, relativeTo: backup) + entries(backup.appendingPathComponent("preferences.plist"), relativeTo: backup)).sorted { $0.path < $1.path }
     }
@@ -246,8 +428,12 @@ enum LibraryBackup {
         let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey])
         guard values.isSymbolicLink != true else { throw BackupError.message("Backups cannot contain symbolic links.") }
         if values.isDirectory == true {
-            return try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
-                .flatMap { try entries($0, relativeTo: root) }
+            var result: [Entry] = []
+            for child in try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
+                if try isIgnoredMetadata(child) { continue }
+                result += try entries(child, relativeTo: root)
+            }
+            return result
         }
         try requireRegularFile(url)
         let file = try FileHandle(forReadingFrom: url); defer { try? file.close() }
@@ -259,8 +445,11 @@ enum LibraryBackup {
         let path = fileComponents.dropFirst(rootComponents.count).joined(separator: "/")
         return [Entry(path: path, bytes: bytes, sha256: hash.finalize().map { String(format: "%02x", $0) }.joined())]
     }
-    private static func writePreferences(_ values: [String: Any], to url: URL) throws {
-        try PropertyListSerialization.data(fromPropertyList: selectedPreferences(values), format: .binary, options: 0).write(to: url, options: .atomic)
+    @discardableResult
+    private static func writePreferences(_ values: [String: Any], to url: URL) throws -> Data {
+        let data = try PropertyListSerialization.data(fromPropertyList: selectedPreferences(values), format: .binary, options: 0)
+        try data.write(to: url, options: .atomic)
+        return data
     }
     private static func readPreferences(_ url: URL) throws -> [String: Any] {
         try requireRegularFile(url)

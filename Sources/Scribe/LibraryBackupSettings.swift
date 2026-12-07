@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 struct LibraryBackupSettings: View {
     @EnvironmentObject private var library: LibraryStore
@@ -44,8 +45,11 @@ struct LibraryBackupSettings: View {
     private func chooseRestore() {
         guard !busy, !backups.isWorking else { return }
         let panel = NSOpenPanel()
-        panel.title = "Choose a Kleio backup folder"
-        panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
+        panel.title = "Choose a Kleio backup"
+        panel.canChooseFiles = true; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
+        if let backupType = UTType("app.talix.scribe.backup") ?? UTType(filenameExtension: "kleiobackup", conformingTo: .package) {
+            panel.allowedContentTypes = [backupType]
+        }
         panel.prompt = "Review Backup"
         guard panel.runModal() == .OK, let backup = panel.url else { return }
         backups.restoreNextLaunch(from: backup, support: LibraryBackup.supportURL, canRestore: { !busy }) { manifest in
