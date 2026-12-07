@@ -162,6 +162,35 @@ final class ManualAutoStopTests: XCTestCase {
                               processes: [slack.bundleID], systemAudioActive: true, call: .inactive), [.stopRecording])
     }
 
+    func testWakeResetsSilenceAndCallEndTimers() {
+        var silenceCore = ManualAutoStopCore()
+        _ = update(&silenceCore, at: origin.addingTimeInterval(120), elapsed: 120)
+        _ = update(&silenceCore, at: origin.addingTimeInterval(240), elapsed: 240)
+
+        silenceCore.handleWake()
+        let wakeTime = origin.addingTimeInterval(3_600)
+        XCTAssertEqual(update(&silenceCore, at: wakeTime, elapsed: 241), [])
+        XCTAssertEqual(update(&silenceCore, at: wakeTime.addingTimeInterval(179), elapsed: 420), [])
+        XCTAssertEqual(update(&silenceCore, at: wakeTime.addingTimeInterval(180), elapsed: 421), [.stopRecording])
+
+        var callEndCore = ManualAutoStopCore()
+        let teams = RecordingApplication(bundleID: "com.microsoft.teams2", name: "Microsoft Teams")
+        let recording = ActiveRecording(mode: .meeting, origin: .manual, application: teams)
+        let joined = CallPresence.active(contextID: "meeting", name: "Teams Meeting")
+        _ = update(&callEndCore, at: origin, recording: recording, elapsed: 0,
+                   processes: [teams.bundleID], systemAudioActive: true, call: joined)
+        XCTAssertEqual(update(&callEndCore, at: origin.addingTimeInterval(60), recording: recording, elapsed: 60,
+                              processes: [teams.bundleID], call: .inactive), [])
+
+        callEndCore.handleWake()
+        XCTAssertEqual(update(&callEndCore, at: wakeTime, recording: recording, elapsed: 61,
+                              processes: [teams.bundleID], call: .inactive), [])
+        XCTAssertEqual(update(&callEndCore, at: wakeTime.addingTimeInterval(14), recording: recording, elapsed: 75,
+                              processes: [teams.bundleID], call: .inactive), [])
+        XCTAssertEqual(update(&callEndCore, at: wakeTime.addingTimeInterval(15), recording: recording, elapsed: 76,
+                              processes: [teams.bundleID], call: .inactive), [.stopRecording])
+    }
+
     private func update(
         _ core: inout ManualAutoStopCore,
         at now: Date,

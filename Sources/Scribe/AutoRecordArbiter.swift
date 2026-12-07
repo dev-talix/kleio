@@ -146,6 +146,11 @@ struct ManualAutoStopCore {
         return []
     }
 
+    mutating func handleWake() {
+        silenceSince = nil
+        callEndedSince = nil
+    }
+
     private mutating func reset() {
         silenceSince = nil
         pausedAt = nil
@@ -222,13 +227,14 @@ struct AutoRecordArbiterCore {
                 phase = .idle
                 return []
             }
+            if now > event.end {
+                cancelledEventIDs.insert(event.eventID)
+                phase = .idle
+                return []
+            }
             guard now >= deadline else { return [] }
-            // A backup holds the countdown open. Give up only once the meeting is over.
+            // A backup holds the countdown open until the meeting is over.
             if startBlocked {
-                if now > event.end {
-                    cancelledEventIDs.insert(event.eventID)
-                    phase = .idle
-                }
                 return []
             }
             phase = .recording(event)
@@ -334,6 +340,17 @@ struct AutoRecordArbiterCore {
         return stop(current, reason: .switchMeeting)
     }
 
+    mutating func handleWake() {
+        audioEvidenceSince = nil
+        silenceSince = nil
+    }
+
+    mutating func resetMetering() {
+        guard case .confirming(let event) = phase else { return }
+        audioEvidenceSince = nil
+        phase = .armed(event)
+    }
+
     private mutating func beginCountdown(
         for event: AutoRecordEvent,
         now: Date,
@@ -412,8 +429,9 @@ final class AutoRecordArbiter: ObservableObject {
     @Published private(set) var phase: AutoRecordPhase = .idle
     @Published private(set) var lastProblem: String?
     nonisolated private static let audioLevelThreshold: Float = 0.04
+    static let meteringStaleInterval: TimeInterval = 0.5
 
-    private var core = AutoRecordArbiterCore()
+    var core = AutoRecordArbiterCore()
     private var manualAutoStopCore = ManualAutoStopCore()
     private let processMonitor = AudioProcessMonitor()
     private weak var calendarSync: CalendarSync?
@@ -421,13 +439,22 @@ final class AutoRecordArbiter: ObservableObject {
     private weak var library: LibraryStore?
     private weak var queue: TranscriptionQueue?
     private var timer: Timer?
-    private var systemAudioActive = false
+    private(set) var systemAudioActive = false
+    private var lastMeteringCallbackTime: Date?
+    private var meteringGeneration: UInt64 = 0
     private var notifiedPermissionFailure = false
     private var isConfigured = false
-    private var startInProgress = false
+    private(set) var startInProgress = false
     private var startBlocked: () -> Bool = { true }
     private var callPresence: (String) -> CallPresence? = { _ in nil }
     private var loggedStartWait = false
+    var meteringStarter: ((_ onError: @escaping @Sendable (String) -> Void, _ onLevel: @escaping @Sendable (Float) -> Void) throws -> Void)?
+
+    deinit {
+        timer?.invalidate()
+        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.didWakeNotification, object: nil)
+        processMonitor.stopMetering()
+    }
 
     func configure(
         calendarSync: CalendarSync,
@@ -477,10 +504,10 @@ final class AutoRecordArbiter: ObservableObject {
         phase = core.phase
     }
 
-    private func tick() {
+    func tick(now: Date = Date()) {
         guard let calendarSync, let recording else { return }
         guard !startInProgress else { return }
-        let now = Date()
+        expireStaleMeteringActivity(at: now)
         if calendarSync.autoRecordEnabled && calendarSync.autoRecordProblem == nil {
             notifiedPermissionFailure = false
         }
@@ -529,22 +556,58 @@ final class AutoRecordArbiter: ObservableObject {
         run(manualCommands)
     }
 
-    private func run(_ commands: [AutoRecordCommand]) {
+    func recordMeteringLevel(_ level: Float, at now: Date = Date()) {
+        lastMeteringCallbackTime = now
+        systemAudioActive = level > Self.audioLevelThreshold
+    }
+
+    func expireStaleMeteringActivity(at now: Date) {
+        if let lastMeteringCallbackTime,
+           now.timeIntervalSince(lastMeteringCallbackTime) > Self.meteringStaleInterval {
+            systemAudioActive = false
+            self.lastMeteringCallbackTime = nil
+        }
+    }
+
+    func run(_ commands: [AutoRecordCommand]) {
         for command in commands {
             switch command {
             case .startMetering:
+                meteringGeneration += 1
+                let generation = meteringGeneration
+                let onError: @Sendable (String) -> Void = { [weak self] message in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.meteringGeneration == generation else { return }
+                        self.handleMeteringRuntimeError(message)
+                    }
+                }
+                let onLevel: @Sendable (Float) -> Void = { [weak self] level in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.meteringGeneration == generation else { return }
+                        self.recordMeteringLevel(level)
+                    }
+                }
                 do {
-                    try processMonitor.startMetering { [weak self] level in
-                        Task { @MainActor in self?.systemAudioActive = level > Self.audioLevelThreshold }
+                    if let meteringStarter {
+                        try meteringStarter(onError, onLevel)
+                    } else {
+                        try processMonitor.startMetering(onError: onError, onLevel: onLevel)
                     }
                 } catch {
-                    lastProblem = error.localizedDescription
-                    notifyPermissionFailureOnce("System audio access is unavailable. Auto-record has stopped.")
-                    run(core.cancel())
+                    if isTransientMeteringError(error) {
+                        DiagLog.log("auto-record metering unavailable (%@); will retry", error.localizedDescription)
+                        resetMeteringForRetry()
+                    } else {
+                        lastProblem = error.localizedDescription
+                        notifyPermissionFailureOnce("System audio access is unavailable. Auto-record has stopped.")
+                        run(core.cancel())
+                    }
                 }
             case .stopMetering:
+                meteringGeneration += 1
                 processMonitor.stopMetering()
                 systemAudioActive = false
+                lastMeteringCallbackTime = nil
             case .postCountdown(let event):
                 postCountdown(for: event)
             case .startRecording(let event):
@@ -557,6 +620,30 @@ final class AutoRecordArbiter: ObservableObject {
                 postOverlap(active: active, waiting: waiting)
             }
         }
+        phase = core.phase
+    }
+
+    private func isTransientMeteringError(_ error: Error) -> Bool {
+        guard let tapError = error as? SystemAudioTap.TapError else { return false }
+        switch tapError {
+        case .configurationChanged, .ambiguousInput:
+            return true
+        case .osStatus, .badFormat, .inconsistentTiming:
+            return false
+        }
+    }
+
+    private func handleMeteringRuntimeError(_ message: String) {
+        DiagLog.log("auto-record metering interrupted (%@); will retry", message)
+        resetMeteringForRetry()
+    }
+
+    private func resetMeteringForRetry() {
+        meteringGeneration += 1
+        processMonitor.stopMetering()
+        systemAudioActive = false
+        lastMeteringCallbackTime = nil
+        core.resetMetering()
         phase = core.phase
     }
 
@@ -580,13 +667,34 @@ final class AutoRecordArbiter: ObservableObject {
             return
         }
         startInProgress = true
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             await recording.startAutoRecording(
                 for: event,
                 library: library,
                 storeCalendarDetails: calendarSync?.storesAutoRecordEventDetails ?? true
             )
             startInProgress = false
+            let cancelledOrDisabled: Bool
+            if calendarSync?.autoRecordEnabled == false {
+                cancelledOrDisabled = true
+            } else if case .recording(let activeEvent) = core.phase, activeEvent.eventID == event.eventID {
+                cancelledOrDisabled = false
+            } else {
+                cancelledOrDisabled = true
+            }
+            if cancelledOrDisabled {
+                if recording.isRecording,
+                   recording.activeRecording?.origin == .autoRecord,
+                   let queue {
+                    recording.stop(library: library, queue: queue)
+                } else if !recording.isRecording {
+                    core.recordingStartFailed()
+                }
+                phase = core.phase
+                tick()
+                return
+            }
             if !recording.isRecording {
                 if let error = recording.lastError {
                     lastProblem = error
@@ -671,6 +779,10 @@ final class AutoRecordArbiter: ObservableObject {
     }
 
     @objc private func workspaceDidWake() {
+        core.handleWake()
+        manualAutoStopCore.handleWake()
+        systemAudioActive = false
+        lastMeteringCallbackTime = nil
         calendarSync?.refresh()
         tick()
     }

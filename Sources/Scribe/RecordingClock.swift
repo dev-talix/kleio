@@ -73,8 +73,26 @@ final class RecordingClock: @unchecked Sendable {
 /// Serial-queue writer that preserves gaps as silence instead of moving later speech earlier.
 /// Both microphone and app capture use this durability and alignment boundary.
 final class TimelineAudioWriter {
+    enum WriterError: LocalizedError {
+        case bufferAllocationFailed
+        case invalidBufferLayout
+
+        var errorDescription: String? {
+            switch self {
+            case .bufferAllocationFailed:
+                return "Could not allocate an audio buffer for writing."
+            case .invalidBufferLayout:
+                return "Audio buffer layout was invalid for writing."
+            }
+        }
+    }
+
+    private static let silenceChunkFrames: AVAudioFrameCount = 4096
+    private static let jitterToleranceSeconds: TimeInterval = 0.004
+
     private var file: AVAudioFile?
     private let clock: RecordingClock
+    private var silenceBuffer: AVAudioPCMBuffer?
 
     init(url: URL, format: AVAudioFormat, clock: RecordingClock) throws {
         file = try AVAudioFile(forWriting: url, settings: format.settings,
@@ -85,39 +103,78 @@ final class TimelineAudioWriter {
     func write(_ buffer: AVAudioPCMBuffer, hostTime: TimeInterval) throws {
         guard let file else { return }
         let rate = buffer.format.sampleRate
+        guard buffer.frameLength > 0, rate.isFinite, rate > 0 else { return }
+        let jitterTolerance = max(AVAudioFramePosition(2), AVAudioFramePosition(rate * Self.jitterToleranceSeconds))
         for slice in clock.captureSlices(at: hostTime, duration: Double(buffer.frameLength) / rate) {
-            let destination = AVAudioFramePosition((slice.start * rate).rounded())
-            let sourceStart = Int((slice.sourceOffset * rate).rounded())
+            let rawDestination = AVAudioFramePosition((slice.start * rate).rounded())
+            let sourceStart = max(0, Int((slice.sourceOffset * rate).rounded()))
             let length = min(Int(buffer.frameLength) - sourceStart, Int((slice.duration * rate).rounded()))
+            let destination: AVAudioFramePosition
+            if file.length > 0 && sourceStart == 0 && abs(rawDestination - file.length) <= jitterTolerance {
+                destination = file.length
+            } else {
+                destination = rawDestination
+            }
             let overlap = Int(max(0, file.length - destination))
             guard length > overlap else { continue }
             // Bound scratch memory even when a disconnected device returns much later.
             if destination > file.length {
-                let silence = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: 4096)!
-                silence.frameLength = silence.frameCapacity
-                for audioBuffer in UnsafeMutableAudioBufferListPointer(silence.mutableAudioBufferList) {
-                    if let data = audioBuffer.mData { memset(data, 0, Int(audioBuffer.mDataByteSize)) }
-                }
+                let silence = try zeroedSilenceBuffer(for: buffer.format)
                 while file.length < destination {
-                    silence.frameLength = AVAudioFrameCount(min(4096, destination - file.length))
+                    silence.frameLength = AVAudioFrameCount(min(Int64(Self.silenceChunkFrames), destination - file.length))
                     try file.write(from: silence)
                 }
             }
             if sourceStart == 0 && overlap == 0 && length == buffer.frameLength {
                 try file.write(from: buffer)
             } else {
-                let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: AVAudioFrameCount(length - overlap))!
-                copy.frameLength = copy.frameCapacity
+                let framesToCopy = length - overlap
+                guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: AVAudioFrameCount(framesToCopy)) else {
+                    throw WriterError.bufferAllocationFailed
+                }
+                copy.frameLength = AVAudioFrameCount(framesToCopy)
                 let source = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
                 let target = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
                 let bytesPerFrame = Int(buffer.format.streamDescription.pointee.mBytesPerFrame)
+                guard source.count == target.count, bytesPerFrame > 0 else {
+                    throw WriterError.invalidBufferLayout
+                }
+                let byteOffset = (sourceStart + overlap) * bytesPerFrame
+                let byteCount = framesToCopy * bytesPerFrame
                 for index in target.indices {
-                    memcpy(target[index].mData!, source[index].mData!.advanced(by: (sourceStart + overlap) * bytesPerFrame), (length - overlap) * bytesPerFrame)
+                    guard let dst = target[index].mData,
+                          let src = source[index].mData,
+                          byteOffset >= 0,
+                          byteOffset + byteCount <= Int(source[index].mDataByteSize),
+                          byteCount <= Int(target[index].mDataByteSize) else {
+                        throw WriterError.invalidBufferLayout
+                    }
+                    memcpy(dst, src.advanced(by: byteOffset), byteCount)
                 }
                 try file.write(from: copy)
             }
         }
     }
 
-    func finish() { file = nil }
+    func finish() {
+        file = nil
+        silenceBuffer = nil
+    }
+
+    private func zeroedSilenceBuffer(for format: AVAudioFormat) throws -> AVAudioPCMBuffer {
+        if let existing = silenceBuffer, existing.format == format {
+            return existing
+        }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: Self.silenceChunkFrames) else {
+            throw WriterError.bufferAllocationFailed
+        }
+        buffer.frameLength = buffer.frameCapacity
+        for audioBuffer in UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList) {
+            if let data = audioBuffer.mData {
+                memset(data, 0, Int(audioBuffer.mDataByteSize))
+            }
+        }
+        silenceBuffer = buffer
+        return buffer
+    }
 }

@@ -34,7 +34,17 @@ final class AudioProcessMonitor {
         "com.operasoftware.Opera",
     ]
 
-    private var meteringTap: SystemAudioTap?
+    private let meteringLock = NSLock()
+    nonisolated(unsafe) private var meteringTap: SystemAudioTap?
+
+    var isMetering: Bool {
+        meteringLock.lock(); defer { meteringLock.unlock() }
+        return meteringTap != nil
+    }
+
+    deinit {
+        stopMetering()
+    }
 
     func hasConferencingProcess(for event: AutoRecordEvent) -> Bool {
         let runningBundleIDs = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
@@ -61,21 +71,29 @@ final class AudioProcessMonitor {
         callAppBundleIDs.contains(bundleID)
     }
 
-    func startMetering(onLevel: @escaping @Sendable (Float) -> Void) throws {
-        guard meteringTap == nil else { return }
+    func startMetering(
+        onError: (@Sendable (String) -> Void)? = nil,
+        onLevel: @escaping @Sendable (Float) -> Void
+    ) throws {
+        guard !isMetering else { return }
         let tap = SystemAudioTap()
         do {
-            try tap.startMetering(onLevel: onLevel)
+            try tap.startMetering(onError: onError, onLevel: onLevel)
+            meteringLock.lock()
             meteringTap = tap
+            meteringLock.unlock()
         } catch {
             tap.stop()
             throw error
         }
     }
 
-    func stopMetering() {
-        meteringTap?.stop()
+    nonisolated func stopMetering() {
+        meteringLock.lock()
+        let tap = meteringTap
         meteringTap = nil
+        meteringLock.unlock()
+        tap?.stop()
     }
 
     nonisolated private static func eventUsesBrowserConference(_ joinURL: URL?) -> Bool {
@@ -84,6 +102,8 @@ final class AudioProcessMonitor {
             host.hasSuffix(".meet.google.com") ||
             host == "teams.microsoft.com" ||
             host.hasSuffix(".teams.microsoft.com") ||
+            host == "teams.cloud.microsoft" ||
+            host.hasSuffix(".teams.cloud.microsoft") ||
             host == "teams.live.com" ||
             host.hasSuffix(".teams.live.com")
     }

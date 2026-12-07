@@ -40,4 +40,25 @@ final class OutputRouteSettleTests: XCTestCase {
         }
         XCTAssertLessThan(clock.now - start, .seconds(2))
     }
+
+    @MainActor
+    func testObserveDeviceChangesSupportsMultipleObserversAndUnregistersHALListeners() {
+        let initialCount = AudioDevices.activeDeviceChangeObserverCount
+        let token1 = AudioDevices.observeDeviceChanges {}
+        let token2 = AudioDevices.observeDeviceChanges {}
+
+        XCTAssertEqual(AudioDevices.activeDeviceChangeObserverCount, initialCount + 2)
+        XCTAssertTrue(AudioDevices.hasInstalledDeviceChangeListeners)
+
+        token1.cancel()
+        token1.cancel()
+        XCTAssertEqual(AudioDevices.activeDeviceChangeObserverCount, initialCount + 1)
+        XCTAssertTrue(AudioDevices.hasInstalledDeviceChangeListeners)
+
+        token2.cancel()
+        XCTAssertEqual(AudioDevices.activeDeviceChangeObserverCount, initialCount)
+        if initialCount == 0 {
+            XCTAssertFalse(AudioDevices.hasInstalledDeviceChangeListeners)
+        }
+    }
 }

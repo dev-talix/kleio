@@ -375,6 +375,18 @@ final class AutoRecordArbiterTests: XCTestCase {
             runningBundleIDs: ["com.apple.Safari"],
             joinURL: URL(string: "https://meet.google.com/abc-defg-hij")
         ))
+        XCTAssertTrue(AudioProcessMonitor.hasConferencingProcess(
+            runningBundleIDs: ["com.google.Chrome"],
+            joinURL: URL(string: "https://teams.cloud.microsoft/l/meetup-join/123")
+        ))
+        XCTAssertTrue(AudioProcessMonitor.hasConferencingProcess(
+            runningBundleIDs: ["com.google.Chrome"],
+            joinURL: URL(string: "https://app.teams.cloud.microsoft/call")
+        ))
+        XCTAssertFalse(AudioProcessMonitor.hasConferencingProcess(
+            runningBundleIDs: [],
+            joinURL: URL(string: "https://teams.cloud.microsoft/l/meetup-join/123")
+        ))
         XCTAssertFalse(AudioProcessMonitor.hasConferencingProcess(
             runningBundleIDs: ["com.apple.Safari"],
             joinURL: URL(string: "https://zoom.us/j/123")
@@ -408,6 +420,191 @@ final class AutoRecordArbiterTests: XCTestCase {
         XCTAssertFalse(document.isAutoRecording)
     }
 
+    func testUnblockedCountdownCancelsWhenMeetingAlreadyEnded() {
+        var core = AutoRecordArbiterCore()
+        let meeting = event(duration: 600)
+        advanceToCountdown(&core, event: meeting)
+
+        // Simulates waking from sleep hours after the meeting ended with startBlocked == false.
+        XCTAssertEqual(
+            update(&core, at: meeting.end.addingTimeInterval(3_600), meetings: [meeting], process: true, system: true, blocked: false),
+            []
+        )
+        XCTAssertEqual(core.phase, .idle)
+
+        // Even if checked again while still within late-join window, cancelled meeting does not restart.
+        var shortCore = AutoRecordArbiterCore()
+        let shortMeeting = event(duration: 60)
+        advanceToCountdown(&shortCore, event: shortMeeting)
+        XCTAssertEqual(
+            update(&shortCore, at: shortMeeting.end.addingTimeInterval(1), meetings: [shortMeeting], process: true, system: true, blocked: false),
+            []
+        )
+        XCTAssertEqual(shortCore.phase, .idle)
+        XCTAssertEqual(
+            update(&shortCore, at: shortMeeting.end.addingTimeInterval(2), meetings: [shortMeeting], process: true, system: true, blocked: false),
+            []
+        )
+        XCTAssertEqual(shortCore.phase, .idle)
+    }
+
+    func testWakeResetsAutoRecordSilenceTimer() {
+        let meeting = event(duration: 7_200)
+        var config = configuration
+        config.silenceMinutes = 3
+        var core = AutoRecordArbiterCore()
+        let start = advanceToRecording(&core, event: meeting, configuration: config)
+
+        // Accumulate 2 minutes of silence before sleep.
+        XCTAssertEqual(update(&core, at: start.addingTimeInterval(1), meetings: [meeting], configuration: config, process: true, recording: true), [])
+        XCTAssertEqual(update(&core, at: start.addingTimeInterval(120), meetings: [meeting], configuration: config, process: true, recording: true), [])
+
+        // Wake an hour later: sleep wall-clock time must not immediately trigger silence auto-stop.
+        core.handleWake()
+        let wakeTime = start.addingTimeInterval(3_600)
+        XCTAssertEqual(update(&core, at: wakeTime, meetings: [meeting], configuration: config, process: true, recording: true), [])
+        XCTAssertEqual(core.phase, .recording(meeting))
+        XCTAssertEqual(update(&core, at: wakeTime.addingTimeInterval(179), meetings: [meeting], configuration: config, process: true, recording: true), [])
+        XCTAssertEqual(
+            update(&core, at: wakeTime.addingTimeInterval(180), meetings: [meeting], configuration: config, process: true, recording: true),
+            [.stopRecording(.silence)]
+        )
+        XCTAssertEqual(core.lastStopReason, .silence)
+    }
+
+    @MainActor
+    func testCancelDuringStartupStopsRecordingAndDoesNotWedge() async throws {
+        let suiteName = "AutoRecordArbiterTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let library = LibraryStore(baseURL: tempDir)
+        let queue = TranscriptionQueue()
+        let driver = SuspendedStartCaptureDriver()
+        let session = RecordingSession(
+            dependencies: RecordingSessionDependencies(
+                makeCapture: { driver },
+                availableDiskCapacity: { _ in 10_000_000_000 },
+                audioDuration: { _ in 1 },
+                enqueue: { _, _ in }
+            ),
+            defaults: defaults
+        )
+        let calendarSync = CalendarSync(defaults: defaults)
+        let arbiter = AutoRecordArbiter()
+        arbiter.configure(
+            calendarSync: calendarSync,
+            recording: session,
+            library: library,
+            queue: queue,
+            startBlocked: { false },
+            callPresence: { _ in nil }
+        )
+
+        // Enable flag directly on defaults (avoids EventKit prompt) so finish checks core.phase == .stopping.
+        defaults.set(true, forKey: CalendarSync.autoRecordEnabledKey)
+        let meeting = event()
+        advanceToRecording(&arbiter.core, event: meeting)
+        arbiter.run([.startRecording(meeting)])
+
+        // Wait until RecordingSession is suspended inside capture.start().
+        await driver.waitUntilStartEntered()
+        XCTAssertTrue(arbiter.startInProgress)
+        XCTAssertFalse(session.isRecording)
+
+        // Cancel while startAutoRecording is still in flight.
+        arbiter.handleNotificationAction(
+            identifier: AutoRecordArbiter.cancelActionIdentifier,
+            userInfo: ["eventID": meeting.eventID]
+        )
+        XCTAssertEqual(arbiter.phase, .stopping(meeting))
+        XCTAssertEqual(arbiter.core.lastStopReason, .cancelled)
+        XCTAssertEqual(driver.stopAudioCalls, 0)
+
+        // Let capture.start() complete so RecordingSession transitions to isRecording == true.
+        driver.resumeStart()
+
+        // Wait for the startup Task and recording finalization to finish.
+        for _ in 0..<100 where arbiter.startInProgress {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await session.waitForFinalization()
+
+        XCTAssertFalse(arbiter.startInProgress)
+        XCTAssertEqual(driver.stopAudioCalls, 1)
+        XCTAssertFalse(session.isRecording)
+
+        arbiter.tick()
+        XCTAssertEqual(arbiter.phase, .idle)
+    }
+
+    @MainActor
+    func testTransientMeteringErrorsResetForRetryWithoutSuspendingAutoRecord() throws {
+        let suiteName = "AutoRecordArbiterTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let calendarSync = CalendarSync(defaults: defaults)
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let library = LibraryStore(baseURL: tempDir)
+        let queue = TranscriptionQueue()
+        let session = RecordingSession(defaults: defaults)
+        let arbiter = AutoRecordArbiter()
+        arbiter.configure(
+            calendarSync: calendarSync,
+            recording: session,
+            library: library,
+            queue: queue,
+            startBlocked: { false },
+            callPresence: { _ in nil }
+        )
+
+        let meeting = event()
+        for transientError in [SystemAudioTap.TapError.configurationChanged, SystemAudioTap.TapError.ambiguousInput] {
+            var core = AutoRecordArbiterCore()
+            _ = update(&core, at: origin, meetings: [meeting])
+            _ = update(&core, at: origin, meetings: [meeting], process: true)
+            XCTAssertEqual(core.phase, .confirming(meeting))
+            arbiter.core = core
+            arbiter.meteringStarter = { _, _ in throw transientError }
+            arbiter.run([.startMetering])
+
+            XCTAssertEqual(arbiter.phase, .armed(meeting))
+            XCTAssertNil(arbiter.lastProblem)
+            XCTAssertNil(calendarSync.autoRecordProblem)
+        }
+
+        // Non-transient OSStatus errors still suspend auto-record and report a permission failure.
+        var core = AutoRecordArbiterCore()
+        _ = update(&core, at: origin, meetings: [meeting])
+        _ = update(&core, at: origin, meetings: [meeting], process: true)
+        arbiter.core = core
+        arbiter.meteringStarter = { _, _ in throw SystemAudioTap.TapError.osStatus("create tap", -1) }
+        arbiter.run([.startMetering])
+
+        XCTAssertEqual(arbiter.phase, .idle)
+        XCTAssertNotNil(arbiter.lastProblem)
+        XCTAssertNotNil(calendarSync.autoRecordProblem)
+    }
+
+    @MainActor
+    func testMeteringActivityExpiresAfterStaleInterval() {
+        let arbiter = AutoRecordArbiter()
+        arbiter.recordMeteringLevel(0.5, at: origin)
+        XCTAssertTrue(arbiter.systemAudioActive)
+
+        arbiter.expireStaleMeteringActivity(at: origin.addingTimeInterval(0.4))
+        XCTAssertTrue(arbiter.systemAudioActive)
+
+        arbiter.expireStaleMeteringActivity(at: origin.addingTimeInterval(0.6))
+        XCTAssertFalse(arbiter.systemAudioActive)
+    }
+
     private func update(
         _ core: inout AutoRecordArbiterCore,
         at date: Date,
@@ -432,4 +629,57 @@ final class AutoRecordArbiterTests: XCTestCase {
             startBlocked: blocked
         )
     }
+}
+
+@MainActor
+private final class SuspendedStartCaptureDriver: RecordingCaptureDriving {
+    var hasMicrophone = true
+    var hasSystemAudio = true
+    var stopAudioCalls = 0
+    private var startEntered = false
+    private var enteredWaiter: CheckedContinuation<Void, Never>?
+    private var startContinuation: CheckedContinuation<Void, Never>?
+
+    func requestMicrophonePermission() async -> Bool { true }
+    func prepareVideo(_ mode: VideoCaptureMode) async throws {}
+
+    func start(
+        mode: RecordingMode,
+        folder: URL,
+        processes: [UInt32]?,
+        clock: RecordingClock,
+        muteSyncApplication: RecordingApplication?,
+        onMuteState: @escaping @Sendable (MeetingMuteObservation) -> Void,
+        onError: @escaping @Sendable (String) -> Void,
+        onWarning: @escaping @Sendable (String) -> Void,
+        onMicLevel: @escaping @Sendable (Float) -> Void,
+        onSystemLevel: @escaping @Sendable (Float) -> Void,
+        onFirstVideoFrame: @escaping @Sendable (TimeInterval) -> Void
+    ) async throws {
+        startEntered = true
+        enteredWaiter?.resume()
+        enteredWaiter = nil
+        await withCheckedContinuation { continuation in
+            startContinuation = continuation
+        }
+    }
+
+    func waitUntilStartEntered() async {
+        if startEntered { return }
+        await withCheckedContinuation { continuation in
+            enteredWaiter = continuation
+        }
+    }
+
+    func resumeStart() {
+        startContinuation?.resume()
+        startContinuation = nil
+    }
+
+    func updateProcesses(_ processes: [UInt32]) throws {}
+    func setPaused(_ paused: Bool) {}
+    func stopAudio() { stopAudioCalls += 1 }
+    func stopVideo() async throws -> RecordingVideoStopResult? { nil }
+    func cancelStart() async { resumeStart() }
+    func close() {}
 }

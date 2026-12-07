@@ -7,6 +7,15 @@ struct AudioDevice: Identifiable, Equatable {
     let name: String
 }
 
+struct AudioDeviceObserverToken: Equatable, Sendable {
+    fileprivate let id: UUID
+
+    @MainActor
+    func cancel() {
+        AudioDevices.removeDeviceChangeObserver(id: id)
+    }
+}
+
 /// Core Audio HAL queries for microphones and the output that anchors app-audio capture.
 enum AudioDevices {
     static let preferredOutputDeviceUIDKey = "preferredOutputDeviceUID"
@@ -100,33 +109,74 @@ enum AudioDevices {
         }
     }
 
-    nonisolated(unsafe) private static var changeCoalescer: DispatchWorkItem?
-    nonisolated(unsafe) private static var deviceChangeHandler: (() -> Void)?
-    nonisolated(unsafe) private static var isObservingDeviceChanges = false
+    @MainActor private static var changeCoalescer: DispatchWorkItem?
+    @MainActor private static var deviceChangeObservers: [UUID: @MainActor () -> Void] = [:]
+    @MainActor private static var deviceChangeListeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+
+    @MainActor static var activeDeviceChangeObserverCount: Int { deviceChangeObservers.count }
+    @MainActor static var hasInstalledDeviceChangeListeners: Bool { !deviceChangeListeners.isEmpty }
 
     /// Calls `handler` on the main queue when a default device or the device list changes.
     /// The Core Audio notifications arrive in bursts, so they are coalesced briefly.
-    static func observeDeviceChanges(_ handler: @escaping () -> Void) {
-        deviceChangeHandler = handler
-        guard !isObservingDeviceChanges else { return }
-        isObservingDeviceChanges = true
-
-        let selectors: [AudioObjectPropertySelector] = [
-            kAudioHardwarePropertyDefaultInputDevice,
-            kAudioHardwarePropertyDefaultOutputDevice,
-            kAudioHardwarePropertyDevices,
-        ]
-        for selector in selectors {
-            var address = address(selector)
-            AudioObjectAddPropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main
-            ) { _, _ in
-                changeCoalescer?.cancel()
-                let work = DispatchWorkItem { deviceChangeHandler?() }
-                changeCoalescer = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    /// Returns a cancellation token that unregisters this observer and removes HAL listeners
+    /// once the last observer unregisters.
+    @discardableResult
+    @MainActor
+    static func observeDeviceChanges(_ handler: @escaping @MainActor () -> Void) -> AudioDeviceObserverToken {
+        let id = UUID()
+        deviceChangeObservers[id] = handler
+        if deviceChangeListeners.isEmpty {
+            let selectors: [AudioObjectPropertySelector] = [
+                kAudioHardwarePropertyDefaultInputDevice,
+                kAudioHardwarePropertyDefaultOutputDevice,
+                kAudioHardwarePropertyDevices,
+            ]
+            for selector in selectors {
+                var propertyAddress = address(selector)
+                let block: AudioObjectPropertyListenerBlock = { _, _ in
+                    MainActor.assumeIsolated {
+                        scheduleDeviceChangeNotification()
+                    }
+                }
+                let status = AudioObjectAddPropertyListenerBlock(
+                    AudioObjectID(kAudioObjectSystemObject), &propertyAddress, DispatchQueue.main, block
+                )
+                if status == noErr {
+                    deviceChangeListeners.append((propertyAddress, block))
+                }
             }
         }
+        return AudioDeviceObserverToken(id: id)
+    }
+
+    @MainActor
+    private static func scheduleDeviceChangeNotification() {
+        changeCoalescer?.cancel()
+        let work = DispatchWorkItem {
+            MainActor.assumeIsolated {
+                let observers = Array(deviceChangeObservers.values)
+                for observer in observers {
+                    observer()
+                }
+            }
+        }
+        changeCoalescer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    @MainActor
+    fileprivate static func removeDeviceChangeObserver(id: UUID) {
+        deviceChangeObservers.removeValue(forKey: id)
+        guard deviceChangeObservers.isEmpty else { return }
+        changeCoalescer?.cancel()
+        changeCoalescer = nil
+        for (originalAddress, block) in deviceChangeListeners {
+            var propertyAddress = originalAddress
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &propertyAddress, DispatchQueue.main, block
+            )
+        }
+        deviceChangeListeners.removeAll()
     }
 
     private static func address(
@@ -183,12 +233,12 @@ enum AudioDevices {
 
     private static func stringProperty(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String? {
         var address = address(selector)
-        var value: CFString?
-        var size = UInt32(MemoryLayout<CFString?>.size)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         let result = withUnsafeMutablePointer(to: &value) {
             AudioObjectGetPropertyData(id, &address, 0, nil, &size, $0)
         }
-        guard result == noErr, let value else { return nil }
-        return value as String
+        guard result == noErr else { return nil }
+        return value?.takeRetainedValue() as String?
     }
 }
