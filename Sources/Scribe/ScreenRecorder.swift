@@ -12,8 +12,23 @@ enum VideoCaptureMode: String, CaseIterable, Identifiable {
 @MainActor
 final class ScreenCapturePicker: NSObject, SCContentSharingPickerObserver {
     private var continuation: CheckedContinuation<SCContentFilter, Error>?
+    private var activeSelectionID: UInt64?
+    private var nextSelectionID: UInt64 = 0
+
+    deinit {
+        SCContentSharingPicker.shared.remove(self)
+    }
 
     func select(_ mode: VideoCaptureMode) async throws -> SCContentFilter {
+        if continuation != nil {
+            cancel()
+        }
+        try Task.checkCancellation()
+
+        nextSelectionID &+= 1
+        let selectionID = nextSelectionID
+        activeSelectionID = selectionID
+
         let picker = SCContentSharingPicker.shared
         var configuration = SCContentSharingPickerConfiguration()
         configuration.allowedPickerModes = mode == .window ? .singleWindow : .singleDisplay
@@ -22,16 +37,38 @@ final class ScreenCapturePicker: NSObject, SCContentSharingPickerObserver {
         picker.defaultConfiguration = configuration
         picker.add(self)
         picker.isActive = true
-        return try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            picker.present(using: mode == .window ? .window : .display)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled, self.activeSelectionID == selectionID else {
+                    if self.activeSelectionID == selectionID {
+                        self.activeSelectionID = nil
+                        self.close()
+                    }
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.continuation = continuation
+                picker.present(using: mode == .window ? .window : .display)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancel(selectionID: selectionID)
+            }
         }
     }
 
     func cancel() {
-        continuation?.resume(throwing: CancellationError())
+        activeSelectionID = nil
+        let pending = continuation
         continuation = nil
         close()
+        pending?.resume(throwing: CancellationError())
+    }
+
+    private func cancel(selectionID: UInt64) {
+        guard activeSelectionID == selectionID else { return }
+        cancel()
     }
 
     func close() {
@@ -45,16 +82,21 @@ final class ScreenCapturePicker: NSObject, SCContentSharingPickerObserver {
 
     nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
         Task { @MainActor in
-            self.continuation?.resume(returning: filter)
+            self.activeSelectionID = nil
+            let pending = self.continuation
             self.continuation = nil
+            self.close()
+            pending?.resume(returning: filter)
         }
     }
 
     nonisolated func contentSharingPickerStartDidFailWithError(_ error: Error) {
         Task { @MainActor in
-            self.continuation?.resume(throwing: error)
+            self.activeSelectionID = nil
+            let pending = self.continuation
             self.continuation = nil
             self.close()
+            pending?.resume(throwing: error)
         }
     }
 }
@@ -66,9 +108,11 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var writer: TimelineVideoWriter?
     private var onError: (@Sendable (String) -> Void)?
     private var onFirstFrame: (@Sendable (TimeInterval) -> Void)?
-    var startOffset: TimeInterval? { sampleQueue.sync { writer?.startOffset } }
+    private var recordedStartOffset: TimeInterval?
+    var startOffset: TimeInterval? { sampleQueue.sync { writer?.startOffset ?? recordedStartOffset } }
     private var failure: Error?
     private var acceptingFrames = false
+    private var stopping = false
 
     func start(filter: SCContentFilter, writingTo url: URL, clock: RecordingClock,
                onError: @escaping @Sendable (String) -> Void,
@@ -85,31 +129,57 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         configuration.showsCursor = true
         configuration.capturesAudio = false
         let writer = try TimelineVideoWriter(url: url, width: configuration.width, height: configuration.height, clock: clock)
-        self.writer = writer
-        self.onError = onError
-        self.onFirstFrame = onFirstFrame
-        acceptingFrames = true
+        sampleQueue.sync {
+            self.writer = writer
+            self.onError = onError
+            self.onFirstFrame = onFirstFrame
+            self.recordedStartOffset = nil
+            self.failure = nil
+            self.stopping = false
+            self.acceptingFrames = true
+        }
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
         self.stream = stream
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
             try await stream.startCapture()
         } catch {
-            sampleQueue.sync { acceptingFrames = false }
-            _ = try? await writer.finish()
             self.stream = nil
+            sampleQueue.sync {
+                self.stopping = true
+                self.acceptingFrames = false
+                self.writer = nil
+                self.onError = nil
+                self.onFirstFrame = nil
+            }
+            _ = try? await writer.finish()
             throw error
         }
     }
 
     func stop() async throws -> TimeInterval {
+        let stream = self.stream
+        self.stream = nil
+        sampleQueue.sync {
+            stopping = true
+            acceptingFrames = false
+            onError = nil
+            onFirstFrame = nil
+        }
         if let stream {
             do { try await stream.stopCapture() }
             catch { sampleQueue.sync { if failure == nil { failure = error } } }
         }
-        stream = nil
-        let writer: TimelineVideoWriter? = sampleQueue.sync { acceptingFrames = false; return self.writer }
-        guard let writer else { throw TimelineVideoWriter.CaptureError.noFrames }
+        let writer: TimelineVideoWriter? = sampleQueue.sync {
+            let activeWriter = self.writer
+            self.recordedStartOffset = activeWriter?.startOffset ?? self.recordedStartOffset
+            self.writer = nil
+            return activeWriter
+        }
+        guard let writer else {
+            if let failure = sampleQueue.sync(execute: { self.failure }) { throw failure }
+            throw TimelineVideoWriter.CaptureError.noFrames
+        }
         let duration = try await writer.finish()
         if let failure = sampleQueue.sync(execute: { self.failure }) { throw failure }
         return duration
@@ -120,7 +190,7 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, acceptingFrames, failure == nil,
+        guard type == .screen, acceptingFrames, !stopping, failure == nil,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let raw = attachments.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete else { return }
         do {
@@ -132,8 +202,10 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func fail(_ error: Error) {
-        guard failure == nil else { return }
+        guard !stopping, failure == nil else { return }
         failure = error
+        let onError = self.onError
+        self.onError = nil
         onError?(error.localizedDescription)
     }
 }
@@ -155,11 +227,12 @@ final class TimelineVideoWriter {
     private let writer: AVAssetWriter
     private let input: AVAssetWriterInput
     private let clock: RecordingClock
-    private var lastSample: CMSampleBuffer?
+    private var lastTimestamp: CMTime?
     private var backpressureStarted: TimeInterval?
     private var finished = false
     private var finalizedDuration: TimeInterval?
     private(set) var startOffset: TimeInterval?
+    var status: AVAssetWriter.Status { writer.status }
 
     init(url: URL, width: Int, height: Int, clock: RecordingClock) throws {
         self.clock = clock
@@ -184,7 +257,10 @@ final class TimelineVideoWriter {
         guard !finished, sampleBuffer.isValid, sampleBuffer.imageBuffer != nil,
               let seconds = clock.captureTime(at: sampleBuffer.presentationTimeStamp.seconds) else { return false }
         let timestamp = CMTime(seconds: seconds - (startOffset ?? seconds), preferredTimescale: 60_000)
-        guard lastSample.map({ timestamp > $0.presentationTimeStamp }) ?? true else { return false }
+        guard lastTimestamp.map({ timestamp > $0 }) ?? true else { return false }
+        guard writer.status == .writing else {
+            throw writer.error ?? CaptureError.writer("Encoder stopped.")
+        }
         guard input.isReadyForMoreMediaData else {
             if writer.status == .failed { throw writer.error ?? CaptureError.writer("Encoder stopped.") }
             if backpressureStarted == nil { backpressureStarted = RecordingClock.now }
@@ -196,24 +272,35 @@ final class TimelineVideoWriter {
         backpressureStarted = nil
         let sample = try Self.retime(sampleBuffer, to: timestamp)
         guard input.append(sample) else { throw writer.error ?? CaptureError.writer("Encoder rejected a frame.") }
-        lastSample = sample
+        lastTimestamp = timestamp
         if startOffset == nil { startOffset = seconds }
         return true
     }
 
     func finish() async throws -> TimeInterval {
         if finished {
-            guard writer.status == .completed, let finalizedDuration else { throw writer.error ?? CaptureError.noFrames }
+            guard writer.status == .completed, let finalizedDuration else {
+                throw writer.error ?? (startOffset != nil ? CaptureError.writer("Encoder stopped.") : CaptureError.noFrames)
+            }
             return finalizedDuration
         }
         finished = true
-        guard let lastSample else { writer.cancelWriting(); throw CaptureError.noFrames }
-        let duration = max(clock.time() - (startOffset ?? 0), lastSample.presentationTimeStamp.seconds + 1 / 30)
+        let lastTimestamp = self.lastTimestamp
+        self.lastTimestamp = nil
+        guard let lastTimestamp else {
+            if writer.status == .writing { writer.cancelWriting() }
+            throw writer.error ?? CaptureError.noFrames
+        }
+        let duration = max(clock.time() - (startOffset ?? 0), lastTimestamp.seconds + 1 / 30)
+        if writer.status == .writing {
+            writer.endSession(atSourceTime: CMTime(seconds: duration, preferredTimescale: 60_000))
+            input.markAsFinished()
+            await writer.finishWriting()
+        }
+        guard writer.status == .completed else {
+            throw writer.error ?? CaptureError.writer("Encoder stopped.")
+        }
         finalizedDuration = duration
-        writer.endSession(atSourceTime: CMTime(seconds: duration, preferredTimescale: 60_000))
-        input.markAsFinished()
-        if writer.status == .writing { await writer.finishWriting() }
-        guard writer.status == .completed else { throw writer.error ?? CaptureError.noFrames }
         return duration
     }
 

@@ -214,6 +214,108 @@ final class RecordingVideoTests: XCTestCase {
         XCTAssertGreaterThan(green.greenComponent, green.blueComponent)
     }
 
+    func testFinishHandlesFailedWriterWithoutCrashingAndStaysIdempotent() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let clock = RecordingClock(start: 100)
+        let writer = try TimelineVideoWriter(url: url, width: 32, height: 32, clock: clock)
+        XCTAssertTrue(try writer.append(frame(at: 100)))
+
+        // Append an incompatible pixel format frame to drive AVAssetWriter into `.failed` status.
+        _ = try? writer.append(incompatibleFrame(at: 100.05))
+        let deadline = Date().addingTimeInterval(2)
+        while writer.status != .failed && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(writer.status, .failed)
+
+        clock.stop(at: 101)
+        do {
+            _ = try await writer.finish()
+            XCTFail("Expected finish() to throw when AVAssetWriter is in .failed status.")
+        } catch {
+            // Expected error without throwing an uncaught Objective-C NSInternalInconsistencyException.
+        }
+        do {
+            _ = try await writer.finish()
+            XCTFail("Expected repeated finish() to remain idempotent and throw.")
+        } catch {
+            // Expected repeated error without crashing.
+        }
+    }
+
+    func testFinishComputesDurationAndRemainsIdempotent() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let clock = RecordingClock(start: 100)
+        let writer = try TimelineVideoWriter(url: url, width: 32, height: 32, clock: clock)
+        XCTAssertTrue(try writer.append(frame(at: 100.25)))
+        XCTAssertTrue(try writer.append(frame(at: 101.25)))
+        // Duplicate/older timestamps are dropped while retaining the latest timestamp.
+        XCTAssertFalse(try writer.append(frame(at: 101.25)))
+        clock.stop(at: 101.25)
+
+        let firstDuration = try await writer.finish()
+        let secondDuration = try await writer.finish()
+        XCTAssertEqual(writer.status, .completed)
+        XCTAssertEqual(writer.startOffset, 0.25)
+        // Last frame is at relative 1.0s, so minimum duration is 1.0 + 1/30s.
+        XCTAssertEqual(firstDuration, 1.0 + 1.0 / 30.0, accuracy: 0.001)
+        XCTAssertEqual(secondDuration, firstDuration)
+    }
+
+    func testFinishWithNoFramesThrowsNoFramesIdempotently() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let clock = RecordingClock(start: 100)
+        let writer = try TimelineVideoWriter(url: url, width: 32, height: 32, clock: clock)
+        clock.stop(at: 101)
+
+        for _ in 0..<2 {
+            do {
+                _ = try await writer.finish()
+                XCTFail("Expected finish() with no frames to throw CaptureError.noFrames.")
+            } catch TimelineVideoWriter.CaptureError.noFrames {
+                // Expected.
+            }
+        }
+        XCTAssertEqual(writer.status, .cancelled)
+    }
+
+    @MainActor
+    func testScreenCapturePickerRejectsAlreadyCancelledTask() async {
+        let picker = ScreenCapturePicker()
+        let task = Task { @MainActor in
+            try await picker.select(.window)
+        }
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Expected select() on a cancelled task to throw CancellationError.")
+        } catch is CancellationError {
+            // Expected.
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    private func incompatibleFrame(at time: TimeInterval) throws -> CMSampleBuffer {
+        var pixel: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 32, 32, kCVPixelFormatType_DepthFloat32,
+            nil, &pixel), kCVReturnSuccess)
+        let image = try XCTUnwrap(pixel)
+        var description: CMVideoFormatDescription?
+        XCTAssertEqual(CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
+            imageBuffer: image, formatDescriptionOut: &description), noErr)
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+            presentationTimeStamp: CMTime(seconds: time, preferredTimescale: 60_000), decodeTimeStamp: .invalid)
+        var buffer: CMSampleBuffer?
+        XCTAssertEqual(CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault,
+            imageBuffer: image, formatDescription: try XCTUnwrap(description), sampleTiming: &timing,
+            sampleBufferOut: &buffer), noErr)
+        return try XCTUnwrap(buffer)
+    }
+
     private func frame(at time: TimeInterval, color: (blue: UInt8, green: UInt8, red: UInt8) = (0, 0, 0)) throws -> CMSampleBuffer {
         var pixel: CVPixelBuffer?
         XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 32, 32, kCVPixelFormatType_32BGRA,
