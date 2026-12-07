@@ -156,4 +156,16 @@ final class ParakeetTranscriberTests: XCTestCase {
         flag.onSet { fired.fulfill() }
         wait(for: [fired], timeout: 1)
     }
+
+    func testZeroAndLongDurationsDoNotPadInMemoryAndProgressThresholdMatchesFluidAudio() {
+        XCTAssertFalse(ParakeetTranscriber.shouldPadInMemory(duration: 0))
+        XCTAssertFalse(ParakeetTranscriber.shouldPadInMemory(duration: -1))
+        XCTAssertFalse(ParakeetTranscriber.shouldPadInMemory(duration: .nan))
+        XCTAssertFalse(ParakeetTranscriber.shouldPadInMemory(duration: .infinity))
+        XCTAssertTrue(ParakeetTranscriber.shouldPadInMemory(duration: 0.4))
+        XCTAssertTrue(ParakeetTranscriber.shouldPadInMemory(duration: 1.49))
+        XCTAssertFalse(ParakeetTranscriber.shouldPadInMemory(duration: ParakeetTranscriber.minimumSeconds))
+        XCTAssertFalse(ParakeetTranscriber.shouldPadInMemory(duration: 3600))
+        XCTAssertEqual(ParakeetTranscriber.progressStreamMinimumSeconds, 15)
+    }
 }

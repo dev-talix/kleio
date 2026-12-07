@@ -32,4 +32,63 @@ final class TranscriberIdleUnloadTests: XCTestCase {
         let loaded = await transcriber.isLoaded
         XCTAssertTrue(loaded)
     }
+
+    func testSpeakerDiarizerIdleTimerUnloadsModelAfterDelay() async throws {
+        let diarizer = SpeakerDiarizer(idleDelay: { 0.15 })
+        await diarizer.simulateLoadedForTesting(.community1)
+        let loaded = await diarizer.isLoaded
+        let loadedModel = await diarizer.loadedModel
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(loadedModel, .community1)
+
+        try await Task.sleep(for: .seconds(0.4))
+        let unloaded = await diarizer.isLoaded
+        let remainingModel = await diarizer.loadedModel
+        XCTAssertFalse(unloaded)
+        XCTAssertNil(remainingModel)
+    }
+
+    func testSpeakerDiarizerNeverSettingKeepsModelLoaded() async throws {
+        let diarizer = SpeakerDiarizer(idleDelay: { nil })
+        await diarizer.simulateLoadedForTesting(.sortformer)
+        try await Task.sleep(for: .seconds(0.25))
+        let loaded = await diarizer.isLoaded
+        let model = await diarizer.loadedModel
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(model, .sortformer)
+    }
+
+    func testSpeakerDiarizerNewAnalysisCancelsPendingIdleUnloadAndReschedulesAfterCompletion() async throws {
+        let diarizer = SpeakerDiarizer(idleDelay: { 0.15 })
+        await diarizer.simulateLoadedForTesting(.community1)
+        try await Task.sleep(for: .seconds(0.08))
+
+        let remainedLoadedDuringAnalysis: Bool = try await diarizer.runAnalysisForTesting(model: .community1) {
+            try await Task.sleep(for: .seconds(0.2))
+            return true
+        }
+        XCTAssertTrue(remainedLoadedDuringAnalysis)
+        let loadedRightAfter = await diarizer.isLoaded
+        XCTAssertTrue(loadedRightAfter)
+
+        try await Task.sleep(for: .seconds(0.35))
+        let unloadedAfterIdle = await diarizer.isLoaded
+        XCTAssertFalse(unloadedAfterIdle)
+    }
+
+    func testTranscriberLoadThrowsImmediatelyWhenTaskAlreadyCancelled() async {
+        let transcriber = Transcriber(idleDelay: { nil })
+        let task = Task {
+            try await transcriber.load(model: "openai_whisper-tiny")
+        }
+        task.cancel()
+        do {
+            try await task.value
+            XCTFail("Cancelled load should throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+    }
 }
