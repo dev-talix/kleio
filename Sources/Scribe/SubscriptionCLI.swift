@@ -12,6 +12,14 @@ enum SubscriptionCLI: String, CaseIterable {
     case codex
     case cursor
 
+    var provider: SummaryService.Provider {
+        switch self {
+        case .claude: return .claudeCode
+        case .codex: return .codex
+        case .cursor: return .cursor
+        }
+    }
+
     var displayName: String {
         switch self {
         case .claude: return "Claude Code"
@@ -145,7 +153,12 @@ enum SubscriptionCLI: String, CaseIterable {
         for directory in directories {
             for name in executableNames {
                 let url = directory.appendingPathComponent(name)
-                if FileManager.default.isExecutableFile(atPath: url.path) { return url }
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
+                   !isDir.boolValue,
+                   FileManager.default.isExecutableFile(atPath: url.path) {
+                    return url
+                }
             }
         }
         return nil
@@ -160,11 +173,39 @@ enum SubscriptionCLI: String, CaseIterable {
 
     static let outputFileName = "summary.md"
 
+    static func validatedModel(_ model: String) -> String? {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("-") else { return nil }
+        let forbidden = CharacterSet.controlCharacters.union(.newlines)
+        guard !trimmed.unicodeScalars.contains(where: { forbidden.contains($0) }) else { return nil }
+        return trimmed
+    }
+
+    private static func escapeInstructionsDelimiters(_ text: String) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: "<\\s*/?\\s*instructions\\b(?:[^>]*>)?",
+            options: [.caseInsensitive]
+        ) else { return text }
+        let range = NSRange(text.startIndex..., in: text)
+        var result = text
+        for match in regex.matches(in: text, range: range).reversed() {
+            guard let swiftRange = Range(match.range, in: result) else { continue }
+            let escaped = String(result[swiftRange])
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+            result.replaceSubrange(swiftRange, with: escaped)
+        }
+        return result
+    }
+
     func invocation(system: String, message: String, model: String, workingDirectory: URL) -> Invocation {
-        let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validModel = Self.validatedModel(model)
         // Codex and Cursor have no system prompt option, so the instructions
-        // lead the message instead.
-        let combined = "<instructions>\n\(system)\n</instructions>\n\n\(message)"
+        // lead the message instead. Escape any embedded instructions tags so
+        // untrusted text cannot break out of the delimiter boundary.
+        let safeSystem = Self.escapeInstructionsDelimiters(system)
+        let safeMessage = Self.escapeInstructionsDelimiters(message)
+        let combined = "<instructions>\n\(safeSystem)\n</instructions>\n\n\(safeMessage)"
         switch self {
         case .claude:
             var arguments = [
@@ -177,7 +218,7 @@ enum SubscriptionCLI: String, CaseIterable {
                 "--permission-prompts", "none",
                 "--system-prompt", system,
             ]
-            if !model.isEmpty { arguments += ["--model", model] }
+            if let validModel { arguments += ["--model", validModel] }
             return Invocation(arguments: arguments, input: message)
         case .codex:
             var arguments = [
@@ -197,7 +238,7 @@ enum SubscriptionCLI: String, CaseIterable {
                 "-C", workingDirectory.path,
                 "-o", workingDirectory.appendingPathComponent(Self.outputFileName).path,
             ]
-            if !model.isEmpty { arguments += ["-m", model] }
+            if let validModel { arguments += ["-m", validModel] }
             arguments.append("-")
             return Invocation(arguments: arguments, input: combined)
         case .cursor:
@@ -208,7 +249,7 @@ enum SubscriptionCLI: String, CaseIterable {
                 "--trust",
                 "--workspace", workingDirectory.path,
             ]
-            if !model.isEmpty { arguments += ["--model", model] }
+            if let validModel { arguments += ["--model", validModel] }
             return Invocation(arguments: arguments, input: combined)
         }
     }
@@ -277,7 +318,13 @@ enum SubscriptionCLI: String, CaseIterable {
 
     func generate(system: String, message: String, model: String, timeout: TimeInterval = 300,
                   searching directories: [URL] = SubscriptionCLI.searchDirectories()) async throws -> String {
-        guard let executable = executableURL(in: directories) else { throw SummaryService.SummaryError.noKey }
+        guard let executable = executableURL(in: directories) else {
+            throw SummaryService.SummaryError.noKey(provider)
+        }
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedModel.isEmpty, Self.validatedModel(trimmedModel) == nil {
+            throw SummaryService.SummaryError.badResponse("Invalid model name.")
+        }
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("kleio-summary-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -370,13 +417,32 @@ enum CLIProcess {
         private let lock = NSLock()
         private var process: Process?
         private var stopped = false
-        private(set) var timedOut = false
+        private var exited = false
+        private var _timedOut = false
+        private var killWorkItem: DispatchWorkItem?
+        private let killGracePeriod: TimeInterval
+
+        init(killGracePeriod: TimeInterval = 5) {
+            self.killGracePeriod = killGracePeriod
+        }
+
+        var isStopped: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return stopped
+        }
+
+        var timedOut: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return _timedOut
+        }
 
         /// Returns false when the run was stopped before the process started.
         func started(_ process: Process) -> Bool {
             lock.lock(); defer { lock.unlock() }
             self.process = process
-            if stopped, process.isRunning { process.terminate() }
+            if stopped {
+                terminateLocked(process)
+            }
             return !stopped
         }
 
@@ -384,17 +450,57 @@ enum CLIProcess {
             lock.lock(); defer { lock.unlock() }
             guard !stopped else { return }
             stopped = true
-            self.timedOut = timedOut
-            guard let process, process.isRunning else { return }
-            process.terminate()
-            DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            _timedOut = timedOut
+            if let process {
+                terminateLocked(process)
             }
+        }
+
+        func finished() {
+            lock.lock(); defer { lock.unlock() }
+            exited = true
+            killWorkItem?.cancel()
+            killWorkItem = nil
+        }
+
+        private func terminateLocked(_ process: Process) {
+            guard !exited, process.isRunning else { return }
+            let pid = process.processIdentifier
+            if pid > 0, getpgid(pid) == pid, pid != getpgrp() {
+                kill(-pid, SIGTERM)
+            }
+            process.terminate()
+            guard killWorkItem == nil else { return }
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let shouldKill = !self.exited && process.isRunning
+                self.lock.unlock()
+                guard shouldKill, pid > 0 else { return }
+                if getpgid(pid) == pid, pid != getpgrp() {
+                    kill(-pid, SIGKILL)
+                }
+                kill(pid, SIGKILL)
+            }
+            killWorkItem = item
+            DispatchQueue.global().asyncAfter(deadline: .now() + killGracePeriod, execute: item)
         }
     }
 
-    static func environment(for executable: URL) -> [String: String] {
-        var environment = ProcessInfo.processInfo.environment
+    static let strippedEnvironmentVariables: Set<String> = [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "CURSOR_API_KEY",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+    ]
+
+    static func environment(for executable: URL,
+                            base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        var environment = base
+        for key in strippedEnvironmentVariables {
+            environment.removeValue(forKey: key)
+        }
         let directories = [executable.deletingLastPathComponent()] + SubscriptionCLI.searchDirectories()
         var seen = Set<String>()
         environment["PATH"] = directories.map(\.path).filter { seen.insert($0).inserted }.joined(separator: ":")
@@ -402,11 +508,16 @@ enum CLIProcess {
     }
 
     static func run(_ executable: URL, arguments: [String], input: Data, workingDirectory: URL,
-                    timeout: TimeInterval) async throws -> Result {
-        let stopper = Stopper()
+                    timeout: TimeInterval, killGracePeriod: TimeInterval = 5) async throws -> Result {
+        try Task.checkCancellation()
+        let stopper = Stopper(killGracePeriod: killGracePeriod)
         let result: Result = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
+                    if stopper.isStopped {
+                        continuation.resume(throwing: stopper.timedOut ? RunError.timedOut(timeout) : CancellationError())
+                        return
+                    }
                     let process = Process()
                     process.executableURL = executable
                     process.arguments = arguments
@@ -438,22 +549,38 @@ enum CLIProcess {
                     process.standardError = stderr
                     // A child that exits early must not kill Kleio with SIGPIPE.
                     _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+                    if stopper.isStopped {
+                        try? stdin.fileHandleForReading.close()
+                        try? stdin.fileHandleForWriting.close()
+                        continuation.resume(throwing: stopper.timedOut ? RunError.timedOut(timeout) : CancellationError())
+                        return
+                    }
                     do {
                         try process.run()
                     } catch {
+                        try? stdin.fileHandleForReading.close()
+                        try? stdin.fileHandleForWriting.close()
                         continuation.resume(throwing: error)
                         return
                     }
-                    _ = stopper.started(process)
+                    try? stdin.fileHandleForReading.close()
+                    let started = stopper.started(process)
                     let deadline = DispatchWorkItem { stopper.stop(timedOut: true) }
-                    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
+                    if started {
+                        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
+                    }
 
                     let writer = DispatchGroup()
-                    DispatchQueue.global().async(group: writer) {
-                        try? stdin.fileHandleForWriting.write(contentsOf: input)
+                    if started {
+                        DispatchQueue.global().async(group: writer) {
+                            try? stdin.fileHandleForWriting.write(contentsOf: input)
+                            try? stdin.fileHandleForWriting.close()
+                        }
+                    } else {
                         try? stdin.fileHandleForWriting.close()
                     }
                     process.waitUntilExit()
+                    stopper.finished()
                     writer.wait()
                     deadline.cancel()
                     let outputData = (try? Data(contentsOf: outputURL)) ?? Data()

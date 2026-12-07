@@ -233,6 +233,42 @@ final class SummaryCredentialTests: XCTestCase {
         XCTAssertNil(backedUp["aiLegacyProvider"])
         XCTAssertNil(backedUp["aiAPIKey"])
     }
+
+    func testMigrationTrimsWhitespaceAndNewlinesOnLegacyKey() throws {
+        defaults.set("openai", forKey: "aiProvider")
+        defaults.set("  sk-legacy-trimmed \n ", forKey: "aiAPIKey")
+
+        try settings.migrateLegacySettings()
+        XCTAssertEqual(credentials.keys, [.openai: "sk-legacy-trimmed"])
+        XCTAssertNil(defaults.object(forKey: "aiAPIKey"))
+
+        defaults.set("  \n\t ", forKey: "aiAPIKey")
+        try settings.migrateLegacySettings()
+        XCTAssertNil(defaults.object(forKey: "aiAPIKey"))
+        XCTAssertEqual(credentials.writes, [.openai])
+    }
+
+    func testRejectsAPIKeysContainingCarriageReturnsOrNewlines() throws {
+        for badKey in ["sk-line1\nX-Injected: 1", "sk-line1\r\nX-Injected: 1", "sk-line1\rX-Injected: 1"] {
+            XCTAssertThrowsError(try settings.saveAPIKey(badKey, for: .anthropic)) { error in
+                XCTAssertEqual(error as? SummarySettings.ValidationError, .invalidAPIKey)
+            }
+        }
+        XCTAssertEqual(credentials.writes, [])
+
+        defaults.set("openai", forKey: "aiProvider")
+        defaults.set("sk-legacy\nsecond-line", forKey: "aiAPIKey")
+        XCTAssertThrowsError(try settings.migrateLegacySettings()) { error in
+            XCTAssertEqual(error as? SummarySettings.ValidationError, .invalidAPIKey)
+        }
+        XCTAssertEqual(defaults.string(forKey: "aiAPIKey"), "sk-legacy\nsecond-line")
+        XCTAssertEqual(credentials.writes, [])
+
+        credentials.keys[.anthropic] = "sk-stored\r\nbad"
+        XCTAssertThrowsError(try settings.apiKey(for: .anthropic)) { error in
+            XCTAssertEqual(error as? SummarySettings.ValidationError, .invalidAPIKey)
+        }
+    }
 }
 
 final class TestSummaryCredentialStore: SummaryCredentialStore {

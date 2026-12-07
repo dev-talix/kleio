@@ -151,24 +151,198 @@ final class SummaryProviderTests: XCTestCase {
         }
         let contextSize = try await makeClient().modelContextSize("gemma3:4b")
         XCTAssertEqual(contextSize, 131072)
+
         URLProtocolStub.handler = { request in
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
              Data(#"{"model_info":{}}"#.utf8))
         }
+        let fallbackContext = try await makeClient().modelContextSize("unknown")
+        XCTAssertEqual(fallbackContext, OllamaClient.defaultContextSize)
+
+        URLProtocolStub.handler = { request in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+             Data("not json".utf8))
+        }
         do {
-            _ = try await makeClient().modelContextSize("unknown")
-            XCTFail("Missing metadata must not silently assume a larger context")
+            _ = try await makeClient().modelContextSize("malformed")
+            XCTFail("Malformed JSON must throw invalidResponse")
         } catch let error as OllamaClient.ClientError {
             XCTAssertEqual(error, .invalidResponse)
         }
     }
 
-    private func makeClient() -> OllamaClient {
+    func testOllamaClassifiesTimeoutCancelledAndUnavailableErrors() async {
+        URLProtocolStub.handler = { _ in throw URLError(.timedOut) }
+        do {
+            _ = try await makeClient().generate(model: "llama3.2", prompt: "Transcript text")
+            XCTFail("Expected timeout error")
+        } catch let error as OllamaClient.ClientError {
+            XCTAssertEqual(error, .timedOut)
+            XCTAssertTrue(error.localizedDescription.contains("timed out"))
+            XCTAssertFalse(error.localizedDescription.contains("not running"))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        do {
+            _ = try await makeClient().modelContextSize("llama3.2")
+            XCTFail("Expected timeout error from modelContextSize")
+        } catch let error as OllamaClient.ClientError {
+            XCTAssertEqual(error, .timedOut)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        URLProtocolStub.handler = { _ in throw URLError(.cancelled) }
+        do {
+            _ = try await makeClient().generate(model: "llama3.2", prompt: "Transcript text")
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("Expected CancellationError, got: \(error)")
+        }
+
+        do {
+            _ = try await makeClient().modelContextSize("llama3.2")
+            XCTFail("Expected cancellation from modelContextSize")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("Expected CancellationError, got: \(error)")
+        }
+
+        URLProtocolStub.handler = { _ in throw URLError(.cannotConnectToHost) }
+        do {
+            _ = try await makeClient().modelContextSize("llama3.2")
+            XCTFail("Expected unavailable error from modelContextSize")
+        } catch let error as OllamaClient.ClientError {
+            XCTAssertEqual(error, .unavailable)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testOllamaDynamicContextSizeScalesWithRequestAndRespectsCap() {
+        let shortContext = SummaryService.ollamaContextSize(
+            system: "Summarize.",
+            message: "Hello world.",
+            maxOutputTokens: 1_536,
+            maxContextSize: 32_768
+        )
+        XCTAssertEqual(shortContext, 4_096)
+
+        let mediumContext = SummaryService.ollamaContextSize(
+            system: String(repeating: "s", count: 1_000),
+            message: String(repeating: "m", count: 5_000),
+            maxOutputTokens: 1_536,
+            maxContextSize: 32_768
+        )
+        XCTAssertEqual(mediumContext, 8_192)
+
+        let cappedContext = SummaryService.ollamaContextSize(
+            system: String(repeating: "s", count: 2_000),
+            message: String(repeating: "m", count: 20_000),
+            maxOutputTokens: 1_536,
+            maxContextSize: 16_384
+        )
+        XCTAssertEqual(cappedContext, 16_384)
+    }
+
+    func testAnthropicMultiBlockResponseParsingAndTransientRetries() async throws {
+        let session = makeStubSession()
+        var attempts = 0
+        URLProtocolStub.handler = { request in
+            attempts += 1
+            if attempts == 1 {
+                return (
+                    HTTPURLResponse(url: request.url!, statusCode: 429, httpVersion: nil,
+                                    headerFields: ["Retry-After": "0.01"])!,
+                    Data(#"{"error":{"type":"rate_limit_error"}}"#.utf8)
+                )
+            }
+            if attempts == 2 {
+                return (
+                    HTTPURLResponse(url: request.url!, statusCode: 529, httpVersion: nil, headerFields: nil)!,
+                    Data(#"{"error":{"type":"overloaded_error"}}"#.utf8)
+                )
+            }
+            let body = """
+            {
+              "stop_reason": "end_turn",
+              "content": [
+                {"type": "thinking", "thinking": "Internal reasoning that must not appear in summary."},
+                {"type": "text", "text": "## Summary\\nFirst part."},
+                {"type": "text", "text": " Second part."}
+              ]
+            }
+            """
+            return (
+                HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                Data(body.utf8)
+            )
+        }
+
+        let summary = try await SummaryService.callAnthropic(
+            "Transcript",
+            system: "Summarize",
+            model: "claude-sonnet-5",
+            apiKey: "test-key",
+            maxTokens: 1_024,
+            session: session,
+            baseRetryDelay: 0.01
+        )
+        XCTAssertEqual(attempts, 3)
+        XCTAssertEqual(summary, "## Summary\nFirst part. Second part.")
+
+        // Non-retryable 401 fails immediately on the first attempt.
+        attempts = 0
+        URLProtocolStub.handler = { request in
+            attempts += 1
+            return (
+                HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!,
+                Data("unauthorized".utf8)
+            )
+        }
+        do {
+            _ = try await SummaryService.callAnthropic(
+                "Transcript",
+                system: "Summarize",
+                model: "claude-sonnet-5",
+                apiKey: "bad-key",
+                maxTokens: 1_024,
+                session: session,
+                baseRetryDelay: 0.01
+            )
+            XCTFail("Expected HTTP 401 failure")
+        } catch SummaryService.SummaryError.badResponse {
+            XCTAssertEqual(attempts, 1)
+        }
+
+        // Thinking-only truncated response reports invalidOutput.
+        let truncatedThinking = Data(#"{"stop_reason":"max_tokens","content":[{"type":"thinking","thinking":"..."}]}"#.utf8)
+        XCTAssertThrowsError(try SummaryService.parseAnthropicResponse(truncatedThinking)) { error in
+            guard case SummaryService.SummaryError.invalidOutput = error else {
+                XCTFail("Expected invalidOutput, got \(error)")
+                return
+            }
+        }
+    }
+
+    func testNoKeyErrorUsesCapturedProvider() {
+        XCTAssertTrue(SummaryService.SummaryError.noKey(.ollama).localizedDescription.contains("Ollama"))
+        XCTAssertTrue(SummaryService.SummaryError.noKey(.claudeCode).localizedDescription.contains("Claude Code"))
+        XCTAssertTrue(SummaryService.SummaryError.noKey(.anthropic).localizedDescription.contains("API key"))
+    }
+
+    private func makeStubSession() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [URLProtocolStub.self]
-        return OllamaClient(
+        return URLSession(configuration: configuration)
+    }
+
+    private func makeClient() -> OllamaClient {
+        OllamaClient(
             baseURL: URL(string: "http://localhost:11434")!,
-            session: URLSession(configuration: configuration)
+            session: makeStubSession()
         )
     }
 }

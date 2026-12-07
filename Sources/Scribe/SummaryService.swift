@@ -54,7 +54,7 @@ enum SummaryService {
     }
 
     enum SummaryError: LocalizedError {
-        case noKey
+        case noKey(Provider? = nil)
         case badResponse(String)
         case unsuitableModel
         case invalidOutput(String)
@@ -64,11 +64,12 @@ enum SummaryService {
 
         var errorDescription: String? {
             switch self {
-            case .noKey:
-                if SummaryService.provider == .ollama {
+            case .noKey(let capturedProvider):
+                let effectiveProvider = capturedProvider ?? SummaryService.provider
+                if effectiveProvider == .ollama {
                     return "Choose an Ollama model in Settings → AI Summaries."
                 }
-                if let cli = SummaryService.provider.subscriptionCLI {
+                if let cli = effectiveProvider.subscriptionCLI {
                     return "Install the \(cli.displayName) CLI and sign in, then try again. See Settings → AI Summaries."
                 }
                 return "No API key configured. Add one in Settings → AI Summaries."
@@ -132,7 +133,7 @@ enum SummaryService {
         // Keep the provider fixed for every part of this request, even if
         // Settings changes while a long transcript is being processed.
         let configuration = try settings.configuration()
-        guard configuration.isConfigured else { throw SummaryError.noKey }
+        guard configuration.isConfigured else { throw SummaryError.noKey(configuration.provider) }
         let selectedProvider = configuration.provider
         let selectedModel = configuration.model
         let selectedKey = configuration.apiKey
@@ -170,11 +171,43 @@ enum SummaryService {
             case .appleIntelligence:
                 return try await callAppleIntelligence(message, system: system, maxTokens: maxOutputTokens)
             case .ollama:
+                let requestContext = ollamaContextSize(
+                    system: system,
+                    message: message,
+                    maxOutputTokens: maxOutputTokens,
+                    maxContextSize: contextSize
+                )
                 return try await OllamaClient().generate(model: selectedModel, system: system, prompt: message,
-                                                       maxTokens: maxOutputTokens, contextSize: contextSize,
+                                                       maxTokens: maxOutputTokens, contextSize: requestContext,
                                                        requireComplete: true, timeout: 300)
             }
         }
+    }
+
+    static func ollamaContextSize(system: String, message: String, maxOutputTokens: Int, maxContextSize: Int) -> Int {
+        let required = system.utf8.count + message.utf8.count + maxOutputTokens + 256
+        let step = 4_096
+        let bucketed = max(step, ((required + step - 1) / step) * step)
+        return min(maxContextSize, bucketed)
+    }
+
+    /// Neutralizes XML-like delimiter tags inside untrusted text so transcript
+    /// content cannot break out of `<source>` or `<instructions>` boundaries.
+    static func escapePromptDelimiters(_ text: String) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: "<\\s*/?\\s*(?:source|instructions)\\b(?:[^>]*>)?",
+            options: [.caseInsensitive]
+        ) else { return text }
+        let range = NSRange(text.startIndex..., in: text)
+        var result = text
+        for match in regex.matches(in: text, range: range).reversed() {
+            guard let swiftRange = Range(match.range, in: result) else { continue }
+            let escaped = String(result[swiftRange])
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+            result.replaceSubrange(swiftRange, with: escaped)
+        }
+        return result
     }
 
     /// One bounded request at a time, with no prefix truncation. The byte
@@ -200,9 +233,10 @@ enum SummaryService {
         let excerptSystem = grounding + "\nWrite factual notes in at most \(noteWords) words. Use third-person prose, without headings, checkboxes, or action lists. Keep separate topics separate, and keep names, numbers, dates, and who said they would do what."
         // Context sizes count tokens, but the budget counts bytes. A token is
         // at least one byte, so this never overfills the context.
-        let budget = contextSize - system.utf8.count - maxOutputTokens - 256
+        let systemBytes = max(system.utf8.count, excerptSystem.utf8.count)
+        let budget = contextSize - systemBytes - maxOutputTokens - 256
         guard budget >= 512 else { throw SummaryError.promptTooLong }
-        var source = transcript
+        var source = escapePromptDelimiters(transcript)
         for _ in 0..<8 {
             try Task.checkCancellation()
             let parts = try chunks(source, maxBytes: budget)
@@ -216,7 +250,7 @@ enum SummaryService {
                 let message = "Condense part \(index + 1) of \(parts.count) into factual notes of at most \(noteWords) words. Keep distinct topics, explicit decisions and tasks. These notes will be combined with all other parts.\n<source>\n\(part)\n</source>"
                 summaries.append(try validatedOutput(await generate(excerptSystem, message)))
             }
-            let condensed = summaries.joined(separator: "\n\n")
+            let condensed = escapePromptDelimiters(summaries.joined(separator: "\n\n"))
             guard condensed.utf8.count < source.utf8.count else {
                 throw SummaryError.invalidOutput("The model copied too much source text instead of summarizing it.")
             }
@@ -316,8 +350,72 @@ enum SummaryService {
         #endif
     }
 
-    private static func callAnthropic(_ message: String, system: String, model: String, apiKey: String,
-                                      maxTokens: Int) async throws -> String {
+    static let cloudSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 300
+        configuration.timeoutIntervalForResource = 600
+        return URLSession(configuration: configuration)
+    }()
+
+    private static let retryableHTTPStatusCodes: Set<Int> = [429, 500, 502, 503, 529]
+
+    static func performCloudRequest(
+        _ request: URLRequest,
+        session: URLSession = cloudSession,
+        maxRetries: Int = 2,
+        baseRetryDelay: TimeInterval = 1.0,
+        maxRetryAfter: TimeInterval = 15.0
+    ) async throws -> (Data, HTTPURLResponse) {
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            let (data, response) = try await session.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                throw SummaryError.badResponse("unexpected response")
+            }
+            if httpResponse.statusCode == 200 {
+                return (data, httpResponse)
+            }
+            guard attempt < maxRetries, retryableHTTPStatusCodes.contains(httpResponse.statusCode) else {
+                throw SummaryError.badResponse(String(data: data, encoding: .utf8) ?? "unknown error")
+            }
+            let delay = retryDelay(
+                for: httpResponse,
+                attempt: attempt,
+                baseDelay: baseRetryDelay,
+                maxRetryAfter: maxRetryAfter
+            )
+            attempt += 1
+            if delay > 0 {
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+            try Task.checkCancellation()
+        }
+    }
+
+    private static func retryDelay(
+        for response: HTTPURLResponse,
+        attempt: Int,
+        baseDelay: TimeInterval,
+        maxRetryAfter: TimeInterval
+    ) -> TimeInterval {
+        if let header = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let seconds = TimeInterval(header),
+           seconds.isFinite,
+           seconds >= 0,
+           seconds <= maxRetryAfter {
+            return seconds
+        }
+        return baseDelay * pow(2.0, Double(attempt))
+    }
+
+    static func callAnthropic(_ message: String, system: String, model: String, apiKey: String,
+                              maxTokens: Int, session: URLSession = cloudSession,
+                              baseRetryDelay: TimeInterval = 1.0) async throws -> String {
         var request = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
         request.httpMethod = "POST"
         request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
@@ -330,23 +428,34 @@ enum SummaryService {
             "system": system,
             "messages": [["role": "user", "content": message]],
         ])
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw SummaryError.badResponse(String(data: data, encoding: .utf8) ?? "unknown error")
-        }
+        let (data, _) = try await performCloudRequest(request, session: session, baseRetryDelay: baseRetryDelay)
+        return try parseAnthropicResponse(data)
+    }
+
+    static func parseAnthropicResponse(_ data: Data) throws -> String {
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let content = json["content"] as? [[String: Any]],
-              let text = content.first?["text"] as? String else {
+              let content = json["content"] as? [[String: Any]] else {
+            throw SummaryError.badResponse("unexpected response shape")
+        }
+        if let stopReason = json["stop_reason"] as? String, stopReason != "end_turn" {
+            throw SummaryError.invalidOutput("The model stopped before finishing the summary.")
+        }
+        let textBlocks = content.compactMap { block -> String? in
+            guard block["type"] as? String == "text" else { return nil }
+            return block["text"] as? String
+        }
+        guard !textBlocks.isEmpty else {
             throw SummaryError.badResponse("unexpected response shape")
         }
         guard json["stop_reason"] as? String == "end_turn" else {
             throw SummaryError.invalidOutput("The model stopped before finishing the summary.")
         }
-        return text
+        return textBlocks.joined()
     }
 
-    private static func callOpenAI(_ message: String, system: String, model: String, apiKey: String,
-                                   maxTokens: Int) async throws -> String {
+    static func callOpenAI(_ message: String, system: String, model: String, apiKey: String,
+                           maxTokens: Int, session: URLSession = cloudSession,
+                           baseRetryDelay: TimeInterval = 1.0) async throws -> String {
         var request = URLRequest(url: URL(string: "https://api.openai.com/v1/chat/completions")!)
         request.httpMethod = "POST"
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -357,10 +466,7 @@ enum SummaryService {
             "max_completion_tokens": maxTokens,
             "messages": [["role": "system", "content": system], ["role": "user", "content": message]],
         ])
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw SummaryError.badResponse(String(data: data, encoding: .utf8) ?? "unknown error")
-        }
+        let (data, _) = try await performCloudRequest(request, session: session, baseRetryDelay: baseRetryDelay)
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = json["choices"] as? [[String: Any]],
               let messageObj = choices.first?["message"] as? [String: Any],
