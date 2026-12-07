@@ -17,9 +17,16 @@ enum SpeakerAnalysis {
         result.rawSegments = document.rawSegments ?? document.segments
         result.speakerAnalysisError = nil
         result.speakerModelUsed = nil
+        struct TrackKey: Hashable {
+            let source: AudioSource
+            let fileName: String
+        }
+
         var attempted = false
         var errors: [String] = []
-        var analyzedSources = Set<AudioSource>()
+        var seenTracks = Set<TrackKey>()
+        var sourceOrder: [AudioSource] = []
+        var tracksBySource: [AudioSource: [AudioTrack]] = [:]
         var voiceprints: [String: [Float]] = [:]
 
         for track in document.tracks {
@@ -27,12 +34,20 @@ enum SpeakerAnalysis {
             // recordings. Named podcast tracks also need no voice inference.
             guard track.source != .microphone, track.speakerName == nil,
                   track.source == .system || analyzeImports,
-                  analyzedSources.insert(track.source).inserted else { continue }
-            let sourceSegments = result.segments.filter { $0.source == track.source }
+                  seenTracks.insert(TrackKey(source: track.source, fileName: track.fileName)).inserted else { continue }
+            if tracksBySource[track.source] == nil {
+                sourceOrder.append(track.source)
+            }
+            tracksBySource[track.source, default: []].append(track)
+        }
+
+        for source in sourceOrder {
+            guard let tracks = tracksBySource[source], !tracks.isEmpty else { continue }
+            let sourceSegments = result.segments.filter { $0.source == source }
             guard !sourceSegments.isEmpty else { continue }
             attempted = true
             if document.expectedRemoteSpeakerCount == 1 {
-                for index in result.segments.indices where result.segments[index].source == track.source {
+                for index in result.segments.indices where result.segments[index].source == source {
                     result.segments[index].speaker = "Speaker 1"
                     result.segments[index].speakerID = nil
                 }
@@ -40,29 +55,47 @@ enum SpeakerAnalysis {
                 continue
             }
             do {
-                try Task.checkCancellation()
-                let detection = try await infer(folder.appendingPathComponent(track.fileName), model, document.expectedRemoteSpeakerCount)
-                try Task.checkCancellation()
-                guard !detection.intervals.isEmpty else {
-                    throw NSError(domain: "Scribe.SpeakerAnalysis", code: 1,
-                                  userInfo: [NSLocalizedDescriptionKey: "No speaker turns were detected. The transcript is preserved; try another speaker model or set the remote speaker count."])
+                var mergedIntervals: [SpeakerInterval] = []
+                var detectedVoiceprints: [(scopedID: String, fallbackLabel: String?, embedding: [Float])] = []
+                let scopePerTrack = tracks.count > 1
+
+                for (trackIndex, track) in tracks.enumerated() {
+                    try Task.checkCancellation()
+                    let detection = try await infer(folder.appendingPathComponent(track.fileName), model, document.expectedRemoteSpeakerCount)
+                    try Task.checkCancellation()
+                    guard !detection.intervals.isEmpty else {
+                        throw NSError(domain: "Scribe.SpeakerAnalysis", code: 1,
+                                      userInfo: [NSLocalizedDescriptionKey: "No speaker turns were detected. The transcript is preserved; try another speaker model or set the remote speaker count."])
+                    }
+                    let offset = track.startOffset ?? 0
+                    for interval in detection.intervals {
+                        let speakerID = scopePerTrack ? "\(trackIndex):\(interval.speakerID)" : interval.speakerID
+                        mergedIntervals.append(
+                            SpeakerInterval(speakerID: speakerID, start: interval.start + offset, end: interval.end + offset)
+                        )
+                    }
+                    for (id, embedding) in detection.voiceprints {
+                        let scopedID = scopePerTrack ? "\(trackIndex):\(id)" : id
+                        let fallbackLabel = scopePerTrack ? nil : detection.speakerLabels[id]
+                        detectedVoiceprints.append((scopedID: scopedID, fallbackLabel: fallbackLabel, embedding: embedding))
+                    }
                 }
-                let offset = track.startOffset ?? 0
-                let intervals = detection.intervals.map {
-                    SpeakerInterval(speakerID: $0.speakerID, start: $0.start + offset, end: $0.end + offset)
-                }
+
                 let assigned = SpeakerDiarizer.assignSpeakers(
-                    to: sourceSegments, using: intervals, splitAtSpeakerChanges: splitAtSpeakerChanges
+                    to: sourceSegments, using: mergedIntervals, splitAtSpeakerChanges: splitAtSpeakerChanges
                 )
-                result.segments.removeAll { $0.source == track.source }
+                result.segments.removeAll { $0.source == source }
                 result.segments.append(contentsOf: assigned)
-                for (id, embedding) in detection.voiceprints {
-                    if let label = detection.speakerLabels[id] { voiceprints[label] = embedding }
+                let mergedLabels = SpeakerDiarizer.speakerLabels(for: mergedIntervals)
+                for entry in detectedVoiceprints {
+                    if let label = entry.fallbackLabel ?? mergedLabels[entry.scopedID] {
+                        voiceprints[label] = entry.embedding
+                    }
                 }
                 result.speakerModelUsed = model.rawValue
             } catch {
                 errors.append(error.localizedDescription)
-                for index in result.segments.indices where result.segments[index].source == track.source {
+                for index in result.segments.indices where result.segments[index].source == source {
                     result.segments[index].speaker = "Unanalyzed audio"
                     result.segments[index].speakerID = nil
                 }

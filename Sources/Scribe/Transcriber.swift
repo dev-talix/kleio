@@ -62,6 +62,7 @@ actor Transcriber {
     func load(model: String) async throws {
         cancelIdleUnload()
         defer { scheduleIdleUnload() }
+        try Task.checkCancellation()
         if loadedModel == model, isLoaded { return }
         loadGeneration += 1
         let generation = loadGeneration
@@ -82,6 +83,7 @@ actor Transcriber {
         }
         loadedModel = model
         refreshVocabularyTokens()
+        try Task.checkCancellation()
     }
 
     nonisolated func cancelCurrent() {
@@ -104,11 +106,13 @@ actor Transcriber {
             activeTranscriptions -= 1
             scheduleIdleUnload()
         }
+        try Task.checkCancellation()
         if let parakeet, let loadedModel {
             return try await transcribe(file: url, with: parakeet, model: loadedModel, source: source,
                                         language: language, translate: translate, onProgress: onProgress)
         }
         guard let whisperKit else { throw TranscriberError.notLoaded }
+        try Task.checkCancellation()
         cancelFlag.clear()
 
         // The queue already owns the configured ReplacementStore. Reading the
@@ -137,8 +141,9 @@ actor Transcriber {
             callback: callback
         )
         if cancelFlag.isSet { throw TranscriberError.cancelled }
+        try Task.checkCancellation()
 
-        return Self.segments(from: results, source: source, duration: duration)
+        return Self.segments(from: results, source: source, duration: Self.boundedDuration(duration))
     }
 
     private func cancelIdleUnload() {
@@ -184,6 +189,7 @@ actor Transcriber {
     ) async throws -> [TranscriptSegment] {
         let selectedLanguage = language?.trimmingCharacters(in: .whitespacesAndNewlines)
         try ParakeetTranscriber.validate(model: model, language: selectedLanguage, translate: translate)
+        try Task.checkCancellation()
         cancelFlag.clear()
         let duration = audioDuration(of: url)
         let progress = onProgress.map { report in { @Sendable (fraction: Double) in report(fraction, "") } }
@@ -233,6 +239,10 @@ actor Transcriber {
         }
         let tokens = tokenizer.encode(text: " Glossary: \(terms.joined(separator: ", ")).")
         vocabularyTokens = tokens.isEmpty ? nil : Array(tokens.prefix(96))
+    }
+
+    nonisolated static func boundedDuration(_ duration: TimeInterval) -> TimeInterval? {
+        duration.isFinite && duration > 0 ? duration : nil
     }
 
     nonisolated static func segments(

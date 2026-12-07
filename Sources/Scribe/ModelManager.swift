@@ -93,6 +93,7 @@ final class ModelManager: ObservableObject {
 
     @Published private(set) var downloadedVariants: Set<String> = []
     @Published private(set) var downloadProgress: [String: Double] = [:]
+    private var activeDownloadTokens: [String: UUID] = [:]
     @Published var selectedVariant: String {
         didSet { UserDefaults.standard.set(selectedVariant, forKey: "selectedModel") }
     }
@@ -118,14 +119,24 @@ final class ModelManager: ObservableObject {
             ?? downloadedVariants.sorted().first
     }
 
+    nonisolated static let requiredWhisperComponents = [
+        "config.json",
+        "MelSpectrogram.mlmodelc",
+        "AudioEncoder.mlmodelc",
+        "TextDecoder.mlmodelc",
+    ]
+
+    nonisolated static func isWhisperModelComplete(at directory: URL, fileManager: FileManager = .default) -> Bool {
+        requiredWhisperComponents.allSatisfy { component in
+            fileManager.fileExists(atPath: directory.appendingPathComponent(component).path)
+        }
+    }
+
     func refresh() {
         let fm = FileManager.default
         let contents = (try? fm.contentsOfDirectory(atPath: Self.modelsFolder.path)) ?? []
         downloadedVariants = Set(contents.filter { name in
-            // A model dir is complete when its MelSpectrogram compile input
-            // exists; a bare folder can be a partial download.
-            fm.fileExists(atPath: Self.modelsFolder.appendingPathComponent("\(name)/config.json").path)
-                || fm.fileExists(atPath: Self.modelsFolder.appendingPathComponent("\(name)/MelSpectrogram.mlmodelc").path)
+            Self.isWhisperModelComplete(at: Self.modelsFolder.appendingPathComponent(name), fileManager: fm)
         }).union(Self.catalog.filter { $0.engine == .parakeet && ParakeetTranscriber.isDownloaded($0.variant) }.map(\.variant))
     }
 
@@ -134,34 +145,51 @@ final class ModelManager: ObservableObject {
     }
 
     func download(_ variant: String) async {
-        guard downloadProgress[variant] == nil else { return }
-        downloadProgress[variant] = 0
-        do {
+        await runDownload(variant) { reportProgress in
             if ParakeetTranscriber.isParakeet(variant) {
-                try await ParakeetTranscriber.download(variant) { [weak self] fraction in
-                    Task { @MainActor in
-                        self?.downloadProgress[variant] = fraction
-                    }
-                }
+                try await ParakeetTranscriber.download(variant, progress: reportProgress)
             } else {
                 _ = try await WhisperKit.download(
                     variant: variant,
                     downloadBase: Self.downloadBase,
                     from: "argmaxinc/whisperkit-coreml",
-                    progressCallback: { [weak self] progress in
-                        Task { @MainActor in
-                            self?.downloadProgress[variant] = progress.fractionCompleted
-                        }
+                    progressCallback: { progress in
+                        reportProgress(progress.fractionCompleted)
                     }
                 )
             }
-            downloadProgress[variant] = nil
-            refresh()
-        } catch {
-            DiagLog.log("model download failed for %@: %@", variant, error.localizedDescription)
-            downloadProgress[variant] = nil
+        }
+    }
+
+    func runDownload(
+        _ variant: String,
+        operation: (@escaping @Sendable (Double) -> Void) async throws -> Void
+    ) async {
+        guard activeDownloadTokens[variant] == nil else { return }
+        let token = UUID()
+        activeDownloadTokens[variant] = token
+        downloadProgress[variant] = 0
+        defer {
+            if activeDownloadTokens[variant] == token {
+                activeDownloadTokens[variant] = nil
+                downloadProgress[variant] = nil
+            }
             refresh()
         }
+        do {
+            try await operation { [weak self] fraction in
+                Task { @MainActor in
+                    self?.updateDownloadProgress(fraction, for: variant, token: token)
+                }
+            }
+        } catch {
+            DiagLog.log("model download failed for %@: %@", variant, error.localizedDescription)
+        }
+    }
+
+    private func updateDownloadProgress(_ fraction: Double, for variant: String, token: UUID) {
+        guard activeDownloadTokens[variant] == token else { return }
+        downloadProgress[variant] = fraction
     }
 
     func delete(_ variant: String) {

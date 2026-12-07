@@ -223,4 +223,99 @@ final class SpeakerAnalysisTests: XCTestCase {
         XCTAssertEqual(result.last?.start, 0.9)
         XCTAssertEqual(result.last?.end, 1.1)
     }
+
+    func testShortAndZeroDurationWordsInsideSpeakerIntervalDoNotSplitIntoUncertainTurns() {
+        let words = [
+            TranscriptWord(start: 0.0, end: 0.3, text: "Go"),
+            TranscriptWord(start: 0.31, end: 0.32, text: " to"),
+            TranscriptWord(start: 0.33, end: 0.33, text: " a"),
+            TranscriptWord(start: 0.35, end: 0.8, text: " meeting."),
+        ]
+        let segment = TranscriptSegment(start: 0.0, end: 0.8, text: "Go to a meeting.", source: .system, words: words)
+        let result = SpeakerDiarizer.assignSpeakers(to: [segment], using: [
+            SpeakerInterval(speakerID: "host", start: 0.0, end: 1.0),
+        ])
+
+        XCTAssertEqual(result.count, 1)
+        XCTAssertEqual(result.first?.speaker, "Speaker 1")
+        XCTAssertEqual(result.first?.text, "Go to a meeting.")
+    }
+
+    func testShortAndZeroDurationWordsStayUncertainInSilenceOrAmbiguousOverlap() {
+        let silentWords = [
+            TranscriptWord(start: 0.0, end: 0.4, text: "Before"),
+            TranscriptWord(start: 1.0, end: 1.01, text: " a"),
+            TranscriptWord(start: 1.2, end: 1.2, text: " to"),
+            TranscriptWord(start: 2.0, end: 2.4, text: " after."),
+        ]
+        let silentSegment = TranscriptSegment(
+            start: 0.0, end: 2.4, text: "Before a to after.", source: .system, words: silentWords
+        )
+        let silentResult = SpeakerDiarizer.assignSpeakers(to: [silentSegment], using: [
+            SpeakerInterval(speakerID: "A", start: 0.0, end: 0.5),
+            SpeakerInterval(speakerID: "A", start: 1.9, end: 2.5),
+        ])
+        XCTAssertEqual(silentResult.map(\.speaker), ["Speaker 1", "Uncertain speaker", "Speaker 1"])
+        XCTAssertEqual(silentResult.map(\.text), ["Before", "a to", "after."])
+
+        let overlappingWords = [
+            TranscriptWord(start: 0.5, end: 0.51, text: "in"),
+            TranscriptWord(start: 0.6, end: 0.6, text: " it"),
+        ]
+        let overlapSegment = TranscriptSegment(
+            start: 0.5, end: 0.6, text: "in it", source: .system, words: overlappingWords
+        )
+        let overlapResult = SpeakerDiarizer.assignSpeakers(to: [overlapSegment], using: [
+            SpeakerInterval(speakerID: "A", start: 0.0, end: 1.0),
+            SpeakerInterval(speakerID: "B", start: 0.0, end: 1.0),
+        ])
+        XCTAssertEqual(overlapResult.map(\.speaker), ["Uncertain speaker"])
+    }
+
+    func testMultiTrackSameSourceAnalyzesAllDistinctTracksAndDeduplicatesExactRepeats() async {
+        let document = ScribeDocument(title: "Multi-track", kind: .recording, status: .ready, tracks: [
+            AudioTrack(source: .microphone, fileName: "mic.caf"),
+            AudioTrack(source: .system, fileName: "call-part1.caf", startOffset: 0),
+            AudioTrack(source: .system, fileName: "call-part1.caf", startOffset: 0),
+            AudioTrack(source: .system, fileName: "call-part2.caf", startOffset: 10),
+        ], segments: [
+            TranscriptSegment(start: 0.5, end: 1.5, text: "First part", source: .system),
+            TranscriptSegment(start: 10.5, end: 11.5, text: "Second part", source: .system),
+        ], microphoneSpeakerName: "Nikhil (Me)")
+
+        actor Recorder {
+            var files: [String] = []
+            func record(_ name: String) { files.append(name) }
+        }
+        let recorder = Recorder()
+
+        let analysis = await SpeakerAnalysis.run(
+            document,
+            folder: URL(fileURLWithPath: "/unused"),
+            model: .community1,
+            analyzeImports: false
+        ) { url, _, _ in
+            await recorder.record(url.lastPathComponent)
+            if url.lastPathComponent == "call-part1.caf" {
+                return SpeakerDiarization(
+                    intervals: [SpeakerInterval(speakerID: "0", start: 0, end: 2)],
+                    voiceprints: ["0": [1, 0]],
+                    speakerLabels: ["0": "Speaker 1"]
+                )
+            } else {
+                return SpeakerDiarization(
+                    intervals: [SpeakerInterval(speakerID: "0", start: 0, end: 2)],
+                    voiceprints: ["0": [0, 1]],
+                    speakerLabels: ["0": "Speaker 1"]
+                )
+            }
+        }
+
+        let analyzedFiles = await recorder.files
+        XCTAssertEqual(analyzedFiles, ["call-part1.caf", "call-part2.caf"])
+        XCTAssertEqual(analysis.speakerAnalysisStatus, .complete)
+        XCTAssertEqual(analysis.segments.map(\.speaker), ["Speaker 1", "Speaker 2"])
+        XCTAssertEqual(analysis.speakerVoiceprints?["Speaker 1"], [1, 0])
+        XCTAssertEqual(analysis.speakerVoiceprints?["Speaker 2"], [0, 1])
+    }
 }

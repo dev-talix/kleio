@@ -48,6 +48,8 @@ final class ParakeetTranscriber: Sendable {
     /// to this length. FluidAudio rejects audio under 0.3 s and can return no
     /// tokens for very short speech.
     nonisolated static let minimumSeconds: TimeInterval = 1.5
+    /// FluidAudio emits chunked progress updates for audio longer than 15 s.
+    nonisolated static let progressStreamMinimumSeconds: TimeInterval = 15
 
     nonisolated static let modelsFolder = ModelManager.downloadBase
         .appendingPathComponent("models/FluidAudio", isDirectory: true)
@@ -121,11 +123,10 @@ final class ParakeetTranscriber: Sendable {
         duration: TimeInterval,
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws -> [TranscriptSegment] {
-        // FluidAudio reports progress only for audio over 15 s and finishes
-        // the stream only then. Files over 30 s always take that path, so a
-        // shorter file never leaves this reader waiting.
+        // FluidAudio reports progress for audio over 15 s and finishes the
+        // stream when chunked transcription completes.
         var progressTask: Task<Void, Never>?
-        if let onProgress, duration > 30 {
+        if let onProgress, duration > Self.progressStreamMinimumSeconds {
             let stream = await asr.transcriptionProgressStream
             progressTask = Task {
                 do {
@@ -140,7 +141,7 @@ final class ParakeetTranscriber: Sendable {
         var state = TdtDecoderState.make(decoderLayers: decoderLayers)
         let hint = version == .v3 ? language.flatMap(Language.init(rawValue:)) : nil
         let result: ASRResult
-        if duration < Self.minimumSeconds {
+        if Self.shouldPadInMemory(duration: duration) {
             let samples = Self.padded(try AudioConverter().resampleAudioFile(url))
             result = try await asr.transcribe(samples, decoderState: &state, language: hint)
         } else {
@@ -156,6 +157,10 @@ final class ParakeetTranscriber: Sendable {
     // MARK: - Pure helpers (no FluidAudio types, unit-tested)
 
     /// Pads 16 kHz samples with trailing zeros up to `minimumSeconds`.
+    nonisolated static func shouldPadInMemory(duration: TimeInterval) -> Bool {
+        duration.isFinite && duration > 0 && duration < minimumSeconds
+    }
+
     static func padded(_ samples: [Float], sampleRate: Int = 16_000) -> [Float] {
         let minimum = Int((Double(sampleRate) * minimumSeconds).rounded(.up))
         guard samples.count < minimum else { return samples }

@@ -13,17 +13,39 @@ struct TextReplacement: Codable, Identifiable, Hashable {
 @MainActor
 final class ReplacementStore: ObservableObject {
     @Published var rules: [TextReplacement] {
-        didSet { save() }
+        didSet {
+            compiledRulesCache = nil
+            save()
+        }
     }
     @Published var caseSensitive: Bool {
-        didSet { UserDefaults.standard.set(caseSensitive, forKey: "replacementCaseSensitive") }
+        didSet {
+            compiledRulesCache = nil
+            UserDefaults.standard.set(caseSensitive, forKey: "replacementCaseSensitive")
+        }
     }
     @Published var wholeWords: Bool {
-        didSet { UserDefaults.standard.set(wholeWords, forKey: "replacementWholeWords") }
+        didSet {
+            compiledRulesCache = nil
+            UserDefaults.standard.set(wholeWords, forKey: "replacementWholeWords")
+        }
     }
     @Published var removeFillerWords: Bool {
         didSet { UserDefaults.standard.set(removeFillerWords, forKey: "removeFillerWords") }
     }
+
+    private struct CompiledRule {
+        let regex: NSRegularExpression
+        let template: String
+    }
+
+    private var compiledRulesCache: [CompiledRule]?
+
+    private static let fillerRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?<![\p{L}\p{N}_])(?:um+|uh+|erm+)(?![\p{L}\p{N}_])(?:\s*,)?\s*"#
+    )
+    private static let punctuationSpacingRegex = try! NSRegularExpression(pattern: #"\s+([,.;:!?])"#)
+    private static let multiSpaceRegex = try! NSRegularExpression(pattern: #" {2,}"#)
 
     nonisolated private static let rulesKey = "textReplacementRules"
 
@@ -76,38 +98,56 @@ final class ReplacementStore: ObservableObject {
     }
 
     func apply(to text: String) -> String {
-        var output = text
-        if removeFillerWords {
-            output = output.replacingOccurrences(
-                of: #"(?i)(?<![\p{L}\p{N}_])(?:um+|uh+|erm+)(?![\p{L}\p{N}_])(?:\s*,)?\s*"#,
-                with: "",
-                options: .regularExpression
-            )
-        }
-        for rule in rules {
-            let original = rule.original.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !original.isEmpty else { continue }
-            let escaped = NSRegularExpression.escapedPattern(for: original)
-            let boundary = wholeWords ? #"(?<![\p{L}\p{N}_])"# + escaped + #"(?![\p{L}\p{N}_])"# : escaped
-            let pattern = caseSensitive ? boundary : "(?i)" + boundary
-            output = output.replacingOccurrences(
-                of: pattern,
-                with: NSRegularExpression.escapedTemplate(for: rule.replacement),
-                options: .regularExpression
-            )
-        }
-        return output
-            .replacingOccurrences(of: #"\s+([,.;:!?])"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #" {2,}"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        apply(text, compiledRules: compiledRules())
     }
 
     func apply(to segments: [TranscriptSegment]) -> [TranscriptSegment] {
-        segments.map { segment in
+        let activeRules = compiledRules()
+        return segments.map { segment in
             var edited = segment
-            edited.text = apply(to: segment.text)
+            edited.text = apply(segment.text, compiledRules: activeRules)
+            if edited.text != segment.text, edited.words != nil,
+               TranscriptTiming.wordRanges(in: edited) == nil {
+                edited.words = nil
+            }
             return edited
         }
+    }
+
+    private func compiledRules() -> [CompiledRule] {
+        if let cached = compiledRulesCache { return cached }
+        let options: NSRegularExpression.Options = caseSensitive ? [] : [.caseInsensitive]
+        let compiled = rules.compactMap { rule -> CompiledRule? in
+            let original = rule.original.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !original.isEmpty else { return nil }
+            let escaped = NSRegularExpression.escapedPattern(for: original)
+            let boundary = wholeWords ? #"(?<![\p{L}\p{N}_])"# + escaped + #"(?![\p{L}\p{N}_])"# : escaped
+            guard let regex = try? NSRegularExpression(pattern: boundary, options: options) else { return nil }
+            return CompiledRule(
+                regex: regex,
+                template: NSRegularExpression.escapedTemplate(for: rule.replacement)
+            )
+        }
+        compiledRulesCache = compiled
+        return compiled
+    }
+
+    private func apply(_ text: String, compiledRules: [CompiledRule]) -> String {
+        var output = text
+        if removeFillerWords {
+            output = Self.replacing(output, regex: Self.fillerRegex, template: "")
+        }
+        for rule in compiledRules {
+            output = Self.replacing(output, regex: rule.regex, template: rule.template)
+        }
+        output = Self.replacing(output, regex: Self.punctuationSpacingRegex, template: "$1")
+        output = Self.replacing(output, regex: Self.multiSpaceRegex, template: " ")
+        return output.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func replacing(_ text: String, regex: NSRegularExpression, template: String) -> String {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
     }
 
     private func save() {

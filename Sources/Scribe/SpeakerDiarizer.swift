@@ -54,8 +54,28 @@ actor SpeakerDiarizer {
         }
     }
 
+    /// Serialized access wrapper for `SortformerDiarizer` across `sortformerQueue`.
+    private struct SortformerBox: @unchecked Sendable {
+        let engine: SortformerDiarizer
+    }
+
     private var communityModels: OfflineDiarizerModels?
     private var sortformer: SortformerDiarizer?
+    private(set) var loadedModel: SpeakerDetectionModel?
+
+    private let sortformerQueue = DispatchQueue(label: "Scribe.SpeakerDiarizer.sortformer", qos: .utility)
+    private let idleDelay: @Sendable () -> TimeInterval?
+    private var idleUnload: Task<Void, Never>?
+    private var idleToken = 0
+    private var activeAnalyses = 0
+
+    var isLoaded: Bool {
+        communityModels != nil || sortformer != nil || loadedModel != nil
+    }
+
+    init(idleDelay: @escaping @Sendable () -> TimeInterval? = { Transcriber.configuredIdleDelay() }) {
+        self.idleDelay = idleDelay
+    }
 
     nonisolated static var modelDirectory: URL {
         ModelManager.downloadBase.appendingPathComponent("diarization-models", isDirectory: true)
@@ -82,6 +102,12 @@ actor SpeakerDiarizer {
 
     /// Called by the user's download button, never implicitly by analysis.
     func prepareModels(for model: SpeakerDetectionModel) async throws {
+        cancelIdleUnload()
+        activeAnalyses += 1
+        defer {
+            activeAnalyses -= 1
+            scheduleIdleUnload()
+        }
         if !Self.modelsReady(for: model) {
             let (repo, _) = Self.assets(for: model)
             let variant = model == .community1 ? "offline" : ModelNames.Sortformer.Variant.balancedV2_1.fileName
@@ -98,7 +124,12 @@ actor SpeakerDiarizer {
         configuration.computeUnits = .all
         switch model {
         case .community1:
-            guard communityModels == nil else { return }
+            sortformer = nil
+            if loadedModel == .sortformer { loadedModel = nil }
+            if communityModels != nil {
+                loadedModel = .community1
+                return
+            }
             let parameters = try Data(contentsOf: folder.appendingPathComponent(ModelNames.OfflineDiarizer.pldaParameters))
             guard let json = try JSONSerialization.jsonObject(with: parameters) as? [String: Any],
                   let tensors = json["tensors"] as? [String: Any],
@@ -119,13 +150,20 @@ actor SpeakerDiarizer {
                 pldaRhoModel: MLModel(contentsOf: folder.appendingPathComponent(ModelNames.OfflineDiarizer.pldaRhoPath), configuration: configuration),
                 pldaPsi: values.map(Double.init), compilationDuration: 0
             )
+            loadedModel = .community1
         case .sortformer:
-            guard sortformer == nil else { return }
+            communityModels = nil
+            if loadedModel == .community1 { loadedModel = nil }
+            if sortformer != nil {
+                loadedModel = .sortformer
+                return
+            }
             let config = SortformerConfig.balancedV2_1
             let model = try MLModel(contentsOf: folder.appendingPathComponent(ModelNames.Sortformer.Variant.balancedV2_1.fileName), configuration: configuration)
             let engine = SortformerDiarizer(config: config)
             engine.initialize(models: try SortformerModels(config: config, main: model))
             sortformer = engine
+            loadedModel = .sortformer
         }
     }
 
@@ -145,6 +183,12 @@ actor SpeakerDiarizer {
         model: SpeakerDetectionModel = .community1,
         expectedSpeakerCount: Int? = nil
     ) async throws -> SpeakerDiarization {
+        cancelIdleUnload()
+        activeAnalyses += 1
+        defer {
+            activeAnalyses -= 1
+            scheduleIdleUnload()
+        }
         if let count = expectedSpeakerCount, count < 1 { throw AnalysisError.invalidSpeakerCount }
         if model == .sortformer,
            !(expectedSpeakerCount.map { (2...4).contains($0) } ?? false) {
@@ -165,12 +209,74 @@ actor SpeakerDiarizer {
                                       speakerLabels: Self.speakerLabels(for: intervals))
         case .sortformer:
             guard let sortformer else { throw AnalysisError.modelsMissing(model) }
-            let timeline = try sortformer.processComplete(audioFileURL: url, keepingEnrolledSpeakers: false)
-            let intervals = timeline.speakers.values.flatMap(\.finalizedSegments).map {
-                SpeakerInterval(speakerID: String($0.speakerIndex), start: TimeInterval($0.startTime), end: TimeInterval($0.endTime))
+            let box = SortformerBox(engine: sortformer)
+            let queue = sortformerQueue
+            let intervals: [SpeakerInterval] = try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    do {
+                        let timeline = try box.engine.processComplete(audioFileURL: url, keepingEnrolledSpeakers: false)
+                        let intervals = timeline.speakers.values.flatMap(\.finalizedSegments).map {
+                            SpeakerInterval(speakerID: String($0.speakerIndex), start: TimeInterval($0.startTime), end: TimeInterval($0.endTime))
+                        }
+                        continuation.resume(returning: intervals)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
             }
             return SpeakerDiarization(intervals: intervals, voiceprints: [:], speakerLabels: Self.speakerLabels(for: intervals))
         }
+    }
+
+    private func cancelIdleUnload() {
+        idleUnload?.cancel()
+        idleUnload = nil
+        idleToken += 1
+    }
+
+    /// The token makes a timer that already woke up harmless after any later
+    /// preparation or analysis.
+    private func scheduleIdleUnload() {
+        cancelIdleUnload()
+        guard isLoaded, let delay = idleDelay() else { return }
+        let token = idleToken
+        idleUnload = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(delay))
+            } catch {
+                return
+            }
+            await self?.unloadIfIdle(token)
+        }
+    }
+
+    private func unloadIfIdle(_ token: Int) {
+        guard token == idleToken, activeAnalyses == 0, let model = loadedModel else { return }
+        communityModels = nil
+        sortformer = nil
+        loadedModel = nil
+        idleUnload = nil
+        DiagLog.log("unloaded idle speaker model %@", model.rawValue)
+    }
+
+    func simulateLoadedForTesting(_ model: SpeakerDetectionModel) {
+        cancelIdleUnload()
+        loadedModel = model
+        scheduleIdleUnload()
+    }
+
+    func runAnalysisForTesting<T: Sendable>(
+        model: SpeakerDetectionModel,
+        body: @Sendable () async throws -> T
+    ) async throws -> T {
+        cancelIdleUnload()
+        activeAnalyses += 1
+        defer {
+            activeAnalyses -= 1
+            scheduleIdleUnload()
+        }
+        loadedModel = model
+        return try await body()
     }
 
     /// Timed words let a short answer keep its speaker even when Whisper puts
@@ -185,20 +291,26 @@ actor SpeakerDiarizer {
             $0.start.isFinite && $0.end.isFinite && $0.end > $0.start
         }
         let labels = speakerLabels(for: validIntervals)
+        let windowPadding: TimeInterval = 0.04
         return segments.flatMap { segment -> [TranscriptSegment] in
             guard segment.source != .microphone else { return [segment] }
-            let localIntervals = validIntervals.filter { $0.end > segment.start && $0.start < segment.end }
+            let minTime = min(segment.start, segment.words?.first?.start ?? segment.start)
+            let maxTime = max(segment.end, segment.words?.last?.end ?? segment.end)
+            let localIntervals = validIntervals.filter {
+                $0.end > max(0, minTime - windowPadding) && $0.start < maxTime + windowPadding
+            }
+            let groupedIntervals = groupedAndSortedIntervals(localIntervals)
             guard splitAtSpeakerChanges,
                   let words = segment.words, !words.isEmpty,
                   TranscriptTiming.wordRanges(in: segment) != nil else {
                 var assigned = segment
                 assigned.speaker = bestSpeaker(start: segment.start, end: segment.end,
-                                               intervals: localIntervals, labels: labels)
+                                               groupedIntervals: groupedIntervals, labels: labels)
                 assigned.speakerID = nil
                 return [assigned]
             }
             let names = words.map {
-                bestSpeaker(start: $0.start, end: $0.end, intervals: localIntervals, labels: labels)
+                bestSpeaker(start: $0.start, end: $0.end, groupedIntervals: groupedIntervals, labels: labels)
             }
             var starts = [0]
             for index in 1..<words.count where names[index] != names[index - 1] {
@@ -213,19 +325,40 @@ actor SpeakerDiarizer {
         }
     }
 
+    private nonisolated static func groupedAndSortedIntervals(
+        _ intervals: [SpeakerInterval]
+    ) -> [(speakerID: String, spans: [SpeakerInterval])] {
+        Dictionary(grouping: intervals, by: \.speakerID).map { id, spans in
+            (speakerID: id, spans: spans.sorted { $0.start < $1.start })
+        }
+    }
+
     private nonisolated static func bestSpeaker(
         start: TimeInterval, end: TimeInterval,
-        intervals: [SpeakerInterval], labels: [String: String]
+        groupedIntervals: [(speakerID: String, spans: [SpeakerInterval])],
+        labels: [String: String]
     ) -> String {
-        let duration = max(0.04, end - start)
+        let minimumWindow: TimeInterval = 0.04
+        let evalStart: TimeInterval
+        let evalEnd: TimeInterval
+        if end - start < minimumWindow {
+            let mid = (start + max(start, end)) / 2
+            evalStart = max(0, mid - minimumWindow / 2)
+            evalEnd = evalStart + minimumWindow
+        } else {
+            evalStart = start
+            evalEnd = end
+        }
+        let duration = evalEnd - evalStart
         var coverage: [String: TimeInterval] = [:]
         // Merge intersecting spans for the same speaker so duplicate model
         // intervals cannot inflate confidence.
-        for (id, spans) in Dictionary(grouping: intervals, by: \.speakerID) {
-            var coveredUntil = start
-            for span in spans.sorted(by: { $0.start < $1.start }) {
-                let lower = max(start, span.start, coveredUntil)
-                let upper = min(end, span.end)
+        for (id, spans) in groupedIntervals {
+            var coveredUntil = evalStart
+            for span in spans {
+                if span.start >= evalEnd { break }
+                let lower = max(evalStart, span.start, coveredUntil)
+                let upper = min(evalEnd, span.end)
                 if upper > lower {
                     coverage[id, default: 0] += upper - lower
                     coveredUntil = upper
