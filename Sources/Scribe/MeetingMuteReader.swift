@@ -12,6 +12,11 @@ struct MeetingMuteObservation: Equatable, Sendable {
 
 protocol MeetingMuteReading {
     func read(application: RecordingApplication) -> MeetingMuteObservation
+    func releaseAccessibility()
+}
+
+extension MeetingMuteReading {
+    func releaseAccessibility() {}
 }
 
 /// Candidate English control labels. Live app acceptance is required before relying on them.
@@ -298,6 +303,7 @@ final class MeetingMuteReader: MeetingMuteReading {
         }
     }
 
+    /// The first read of Slack or Teams asks it to expose its content.
     func read(application: RecordingApplication) -> MeetingMuteObservation {
         let snapshot = snapshot(application: application, forCallDetection: false)
         let result = MeetingMuteParser.parse(snapshot, sourceName: application.name, observedAt: ax.now)
@@ -305,7 +311,7 @@ final class MeetingMuteReader: MeetingMuteReading {
         return result
     }
 
-    /// Call only while call detection is enabled. The first read of Slack or Teams asks it to expose its content.
+    /// Call only while call detection is enabled.
     func readCall(application: RecordingApplication, debug: Bool = false) -> CallPresence {
         let snapshot = snapshot(application: application, forCallDetection: true)
         var presence = CallPresenceParser.parse(snapshot, isBrowser: Self.browserBundles.contains(application.bundleID))
@@ -397,7 +403,7 @@ final class MeetingMuteReader: MeetingMuteReading {
             processID = pid
         }
         let root = ax.application(pid)
-        if forCallDetection { expose(root, processID: pid, bundleID: application.bundleID) }
+        expose(root, processID: pid, bundleID: application.bundleID)
         do {
             var contexts: [MeetingMuteParser.Context] = []
             var currentIdentities: [Identity] = []

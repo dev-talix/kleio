@@ -28,8 +28,10 @@ final class MeetingMuteMonitorTests: XCTestCase {
         XCTAssertEqual(result.floatChannelData![0][300], 0)
         XCTAssertEqual(updates.values.map(\.state), [.unmuted, .unmuted, .muted])
         monitor.stop()
+        monitor.stop()
         monitor.poll()
         XCTAssertEqual(reader.readCount, 3)
+        XCTAssertEqual(reader.releaseCount, 1)
     }
 
     func testStopDuringReadDiscardsLateUnmutedResult() {
@@ -38,10 +40,32 @@ final class MeetingMuteMonitorTests: XCTestCase {
         let updates = ObservationStore()
         let monitor = MeetingMuteMonitor(application: .init(bundleID: "test", name: "Meeting"),
                                         reader: reader, gate: gate, onUpdate: { updates.append($0) })
-        reader.duringRead = { monitor.stop() }
+        reader.duringRead = {
+            monitor.stop()
+            XCTAssertEqual(reader.releaseCount, 0, "Release must wait until the in-flight read returns.")
+        }
         monitor.poll()
         XCTAssertTrue(updates.values.isEmpty)
         XCTAssertFalse(gate.hasFreshUnmutedObservation(at: 100))
+        XCTAssertEqual(reader.releaseCount, 1)
+    }
+
+    func testStartAndStopReleasesAccessibilityOnce() {
+        let reader = FakeMuteReader()
+        let polled = expectation(description: "polled")
+        let released = expectation(description: "released")
+        reader.duringRead = {
+            if reader.readCount == 1 { polled.fulfill() }
+        }
+        reader.onRelease = { released.fulfill() }
+        let monitor = MeetingMuteMonitor(application: .init(bundleID: "test", name: "Meeting"),
+                                        reader: reader, gate: MeetingMicrophoneGate(now: { 100 }),
+                                        onUpdate: { _ in })
+        monitor.start()
+        wait(for: [polled], timeout: 2)
+        monitor.stop()
+        wait(for: [released], timeout: 2)
+        XCTAssertEqual(reader.releaseCount, 1)
     }
 
     func testStatusExpiresAndRejectsMissingContextAndFutureTimes() {
@@ -67,11 +91,17 @@ final class MeetingMuteMonitorTests: XCTestCase {
 private final class FakeMuteReader: MeetingMuteReading {
     var observation = MeetingMuteObservation(state: .unmuted, contextID: "call", sourceName: "Meeting", observedAt: 100)
     var readCount = 0
+    var releaseCount = 0
     var duringRead: (() -> Void)?
+    var onRelease: (() -> Void)?
     func read(application: RecordingApplication) -> MeetingMuteObservation {
         readCount += 1
         duringRead?()
         return observation
+    }
+    func releaseAccessibility() {
+        releaseCount += 1
+        onRelease?()
     }
 }
 

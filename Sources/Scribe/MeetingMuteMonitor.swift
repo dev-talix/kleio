@@ -24,6 +24,9 @@ final class MeetingMuteMonitor: @unchecked Sendable {
     private let queue = DispatchQueue(label: "Kleio.MeetingMute", qos: .userInitiated)
     private let lock = NSLock()
     private var active = true
+    private var started = false
+    private var reading = false
+    private var needsRelease = false
     private var timer: DispatchSourceTimer?
 
     init(application: RecordingApplication, reader: any MeetingMuteReading = MeetingMuteReader(),
@@ -37,6 +40,7 @@ final class MeetingMuteMonitor: @unchecked Sendable {
     func start() {
         lock.lock(); defer { lock.unlock() }
         guard active, timer == nil else { return }
+        started = true
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: 0.2, leeway: .milliseconds(10))
         timer.setEventHandler { [weak self] in self?.poll() }
@@ -45,24 +49,58 @@ final class MeetingMuteMonitor: @unchecked Sendable {
     }
 
     func stop() {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        let wasActive = active
         active = false
+        let wasStarted = started
         timer?.cancel()
         timer = nil
+        let shouldReleaseNow = wasActive && !wasStarted && !reading
+        if wasActive && !shouldReleaseNow {
+            needsRelease = true
+        }
+        lock.unlock()
+
+        if shouldReleaseNow {
+            reader.releaseAccessibility()
+        } else if wasActive && wasStarted {
+            queue.async { self.releaseIfNeeded() }
+        }
     }
 
     // Called on the serial queue in production, directly with fake readers in tests.
     func poll() {
         lock.lock()
-        let shouldRead = active
+        guard active else {
+            lock.unlock()
+            return
+        }
+        reading = true
         lock.unlock()
-        guard shouldRead else { return }
+
         let observation = reader.read(application: application)
-        lock.lock(); defer { lock.unlock() }
-        guard active else { return }
+
+        lock.lock()
+        reading = false
+        guard active else {
+            let shouldRelease = needsRelease
+            needsRelease = false
+            lock.unlock()
+            if shouldRelease { reader.releaseAccessibility() }
+            return
+        }
         gate.record(state: observation.state, contextID: observation.contextID, at: observation.observedAt,
                     readStartedAt: observation.readStartedAt)
         onUpdate(observation)
+        lock.unlock()
+    }
+
+    private func releaseIfNeeded() {
+        lock.lock()
+        let shouldRelease = needsRelease && !reading
+        if shouldRelease { needsRelease = false }
+        lock.unlock()
+        if shouldRelease { reader.releaseAccessibility() }
     }
 
     deinit { timer?.cancel() }

@@ -185,13 +185,90 @@ final class MeetingMicrophoneGateTests: XCTestCase {
         gate.record(state: .unmuted, contextID: "meeting", at: time, readStartedAt: 100.2)
         time = 100.45
         gate.record(state: .unmuted, contextID: "meeting", at: time, readStartedAt: 100.4)
+        XCTAssertEqual(gate.retainedState.intervals, 1)
         _ = gate.enqueue(buffer(frames: 500), hostTime: 100, at: time)
         let values = samples(gate.drain(at: time, finishing: true)[0].buffer)
+        // Outer read windows lack confirmation on one side and stay silent.
         XCTAssertEqual(values[25], 0)
         XCTAssertEqual(values[100], 0.5)
-        XCTAssertEqual(values[225], 0)
+        // Interior read window has unmuted confirmations before and after it, so it bridges cleanly.
+        XCTAssertEqual(values[225], 0.5)
         XCTAssertEqual(values[300], 0.5)
         XCTAssertEqual(values[425], 0)
+    }
+
+    func testConsecutiveUnmutedPollsWithReadLatencyBridgeWithoutDropoutsAndFailClosedOnMute() {
+        for start in [100.0, 100.2, 100.4, 100.6] {
+            time = start + 0.01
+            gate.record(state: .unmuted, contextID: "meeting", at: time, readStartedAt: start)
+        }
+        // Mute on the next poll must fail closed at the last unmuted readStart (100.6),
+        // without bridging the trailing [100.6, 100.61) read window.
+        time = 100.81
+        gate.record(state: .muted, contextID: "meeting", at: time, readStartedAt: 100.8)
+        XCTAssertEqual(gate.retainedState.intervals, 1)
+
+        _ = gate.enqueue(buffer(frames: 700), hostTime: 100, at: time)
+        let values = samples(gate.drain(at: time, finishing: true)[0].buffer)
+        XCTAssertTrue(values[0..<10].allSatisfy { $0 == 0 })
+        // Every interior frame from poll 1's completion through poll 4's start is continuous,
+        // including poll 2's [100.20, 100.21) and poll 3's [100.40, 100.41) read windows.
+        XCTAssertTrue(values[11..<599].allSatisfy { $0 == 0.5 })
+        XCTAssertTrue(values[600...].allSatisfy { $0 == 0 })
+
+        // Unavailable or context switches after an unmuted poll must also fail closed at readStart.
+        for interruption: (MeetingMuteState, String?) in [(.unavailable("lost"), nil), (.unmuted, "other")] {
+            time = 200
+            gate.reset()
+            time = 200.01
+            gate.record(state: .unmuted, contextID: "meeting", at: time, readStartedAt: 200.0)
+            time = 200.21
+            gate.record(state: .unmuted, contextID: "meeting", at: time, readStartedAt: 200.2)
+            time = 200.41
+            gate.record(state: interruption.0, contextID: interruption.1, at: time, readStartedAt: 200.4)
+            _ = gate.enqueue(buffer(frames: 300), hostTime: 200, at: time)
+            let span = samples(gate.drain(at: time, finishing: true)[0].buffer)
+            XCTAssertTrue(span[0..<10].allSatisfy { $0 == 0 })
+            XCTAssertTrue(span[11..<199].allSatisfy { $0 == 0.5 })
+            XCTAssertTrue(span[200...].allSatisfy { $0 == 0 })
+        }
+    }
+
+    func testSlightHostTimeSkewPreservesPendingSpeechInTimelineOrder() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let clock = RecordingClock(start: 100)
+        let writer = try TimelineAudioWriter(url: url, format: buffer(frames: 1).format, clock: clock)
+
+        var emitted: [MeetingMicrophoneGate.Output] = []
+        observe(.unmuted, at: 100.0)
+        emitted += gate.enqueue(buffer(frames: 100), hostTime: 100.0, at: 100.1)
+        observe(.unmuted, at: 100.2)
+        emitted += gate.enqueue(buffer(frames: 100), hostTime: 100.1, at: 100.2)
+        emitted += gate.enqueue(buffer(frames: 100), hostTime: 100.2, at: 100.3)
+        // Slight 1 µs clock skew (hostTime > time) must stay silent without jumping ahead of pending buffers.
+        emitted += gate.enqueue(buffer(frames: 100), hostTime: 100.300001, at: 100.3)
+        observe(.unmuted, at: 100.4)
+        emitted += gate.enqueue(buffer(frames: 100), hostTime: 100.4, at: 100.5)
+        observe(.unmuted, at: 100.6)
+        emitted += gate.drain(at: 100.6, finishing: true)
+
+        for pair in zip(emitted, emitted.dropFirst()) {
+            XCTAssertLessThanOrEqual(pair.0.hostTime, pair.1.hostTime)
+        }
+        for output in emitted {
+            try writer.write(output.buffer, hostTime: output.hostTime)
+        }
+        writer.finish()
+
+        let file = try AVAudioFile(forReading: url)
+        XCTAssertEqual(file.length, 500)
+        let result = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 500)!
+        try file.read(into: result)
+        let values = samples(result)
+        XCTAssertTrue(values[0..<300].allSatisfy { $0 == 0.5 })
+        XCTAssertTrue(values[300..<400].allSatisfy { $0 == 0 })
+        XCTAssertTrue(values[400..<500].allSatisfy { $0 == 0.5 })
     }
 
     func testInvalidReadWindowAndSingleObservationCannotAdmitSamples() {
