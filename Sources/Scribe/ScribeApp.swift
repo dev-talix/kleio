@@ -112,6 +112,9 @@ enum Main {
         do {
             try LibraryBackup.restoreOnLaunch(support: LibraryBackup.supportURL, defaults: .standard, domain: "app.talix.scribe")
         } catch {
+            _ = NSApplication.shared
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = "Library restore couldn't finish"
             alert.informativeText = error.localizedDescription + " Quit and reopen Kleio after checking the backup location and available disk space."
@@ -170,6 +173,7 @@ struct ScribeApp: App {
     @StateObject private var calendarSync = CalendarSync()
     @StateObject private var autoRecordArbiter = AutoRecordArbiter()
     @StateObject private var callDetection = CallDetectionController()
+    @State private var didConfigure = false
 
     var body: some Scene {
         // A single-window scene, so openWindow(id: "main") brings the existing
@@ -187,6 +191,8 @@ struct ScribeApp: App {
                 .environmentObject(importer)
                 .environmentObject(calendarSync)
                 .onAppear {
+                    guard !didConfigure else { return }
+                    didConfigure = true
                     queue.configure(
                         library: library,
                         modelManager: modelManager,
@@ -198,16 +204,6 @@ struct ScribeApp: App {
                     watchFolders.configure(library: library, queue: queue, importer: importer)
                     recording.configureStartAvailability { [weak backups = backups] in
                         backups?.isWorking == true ? "Finish the backup or restore before starting a recording." : nil
-                    }
-                    appDelegate.onOpenFiles = { urls in
-                        Task {
-                            let ids = await importer.importFiles(urls, library: library, queue: queue)
-                            if let first = ids.first { appState.select(document: first) }
-                        }
-                    }
-                    appDelegate.onCommandURL = { command in
-                        KleioURLCommandHandler(recording: recording, library: library, queue: queue,
-                                               appState: appState).handle(command)
                     }
                     appDelegate.hasBackgroundWork = {
                         importer.isBusy || queue.isBusy || summaries.isBusy || backups.isWorking
@@ -243,6 +239,18 @@ struct ScribeApp: App {
                         },
                         didStart: { appState.select(document: $0) }
                     )
+                    // Attach external open/URL handlers last so any buffered cold-launch
+                    // events replay after every subsystem is configured.
+                    appDelegate.onOpenFiles = { urls in
+                        Task {
+                            let ids = await importer.importFiles(urls, library: library, queue: queue)
+                            if let first = ids.first { appState.select(document: first) }
+                        }
+                    }
+                    appDelegate.onCommandURL = { command in
+                        KleioURLCommandHandler(recording: recording, library: library, queue: queue,
+                                               appState: appState).handle(command)
+                    }
                 }
                 .frame(minWidth: 940, minHeight: 560)
         }
@@ -294,8 +302,14 @@ struct ScribeApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     /// Set once by ScribeApp; a direct callback (not a notification) so
     /// files import exactly once no matter how many windows exist.
-    var onOpenFiles: (([URL]) -> Void)?
-    var onCommandURL: ((KleioURLCommand) -> Void)?
+    var onOpenFiles: (([URL]) -> Void)? {
+        didSet { flushPendingOpenFiles() }
+    }
+    var onCommandURL: ((KleioURLCommand) -> Void)? {
+        didSet { flushPendingCommandURLs() }
+    }
+    private var pendingOpenFiles: [URL] = []
+    private var pendingCommandURLs: [KleioURLCommand] = []
     weak var calendarSync: CalendarSync?
     weak var autoRecordArbiter: AutoRecordArbiter?
     weak var recording: RecordingSession?
@@ -381,15 +395,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
+        handleOpenURLs(urls)
+    }
+
+    func handleOpenURLs(_ urls: [URL]) {
         var files: [URL] = []
         for url in urls {
             if let command = KleioURLCommand.parse(url) {
-                onCommandURL?(command)
+                if let onCommandURL {
+                    onCommandURL(command)
+                } else {
+                    pendingCommandURLs.append(command)
+                }
             } else if url.isFileURL {
                 files.append(url)
             }
         }
-        if !files.isEmpty { onOpenFiles?(files) }
+        if !files.isEmpty {
+            if let onOpenFiles {
+                onOpenFiles(files)
+            } else {
+                pendingOpenFiles.append(contentsOf: files)
+            }
+        }
+    }
+
+    private func flushPendingOpenFiles() {
+        guard let onOpenFiles, !pendingOpenFiles.isEmpty else { return }
+        let files = pendingOpenFiles
+        pendingOpenFiles.removeAll()
+        onOpenFiles(files)
+    }
+
+    private func flushPendingCommandURLs() {
+        guard let onCommandURL, !pendingCommandURLs.isEmpty else { return }
+        let commands = pendingCommandURLs
+        pendingCommandURLs.removeAll()
+        for command in commands {
+            onCommandURL(command)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

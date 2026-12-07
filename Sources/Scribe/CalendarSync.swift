@@ -33,32 +33,58 @@ struct Meeting: Identifiable, Equatable {
         lhs.joinURL == rhs.joinURL &&
         lhs.attendeeCount == rhs.attendeeCount &&
         lhs.notes == rhs.notes &&
-        lhs.location == rhs.location
+        lhs.location == rhs.location &&
+        lhs.isMeeting == rhs.isMeeting
     }
 }
 
 enum MeetingDetector {
-    private static let conferencePattern = #"(?i)(?:https?://)?(?:[a-z0-9-]+\.)?(?:zoom\.us|meet\.google\.com|teams\.microsoft\.com|teams\.live\.com|webex\.com)(?:/[^\s<>\]\[\"']*)?|facetime:(?://)?[^\s<>\]\[\"']+"#
+    private static let allowedConferenceHosts = [
+        "zoom.us",
+        "meet.google.com",
+        "teams.microsoft.com",
+        "teams.live.com",
+        "webex.com",
+    ]
+
+    private static let conferencePattern: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)(?<![a-z0-9.:\-/@])(?:(?:https://)?(?:[a-z0-9-]+\.)*(?:zoom\.us|meet\.google\.com|teams\.microsoft\.com|teams\.live\.com|webex\.com)(?:[/?#][^\s<>\]\[\"']*)?(?=$|[\s<>\]\[\"') ,])|facetime(?:-audio)?:(?://)?[^\s<>\]\[\"']+)"#
+    )
 
     static func firstConferenceURL(url: String?, location: String?, notes: String?) -> URL? {
         firstConferenceURL(in: [url, location, notes].compactMap { $0 })
     }
 
     static func firstConferenceURL(in strings: [String]) -> URL? {
-        let expression = try? NSRegularExpression(pattern: conferencePattern)
+        guard let expression = conferencePattern else { return nil }
         for string in strings {
             let range = NSRange(string.startIndex..., in: string)
-            guard let match = expression?.firstMatch(in: string, range: range),
-                  let matchRange = Range(match.range, in: string) else { continue }
-            var value = String(string[matchRange])
-            if !value.lowercased().hasPrefix("http") && !value.lowercased().hasPrefix("facetime:") {
-                value = "https://\(value)"
-            }
-            if let result = URL(string: value) {
-                return result
+            for match in expression.matches(in: string, range: range) {
+                guard let matchRange = Range(match.range, in: string) else { continue }
+                var value = String(string[matchRange])
+                let lower = value.lowercased()
+                if !lower.hasPrefix("https://") && !lower.hasPrefix("facetime:") && !lower.hasPrefix("facetime-audio:") {
+                    value = "https://\(value)"
+                }
+                if let result = URL(string: value), isAllowedJoinURL(result) {
+                    return result
+                }
             }
         }
         return nil
+    }
+
+    static func isAllowedJoinURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        switch scheme {
+        case "https":
+            guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+            return allowedConferenceHosts.contains { host == $0 || host.hasSuffix(".\($0)") }
+        case "facetime", "facetime-audio":
+            return true
+        default:
+            return false
+        }
     }
 
     static func qualifies(joinURL: URL?, attendeeCount: Int, onlyWithLinks: Bool) -> Bool {
@@ -132,6 +158,9 @@ final class CalendarSync: NSObject, ObservableObject {
             if newValue {
                 Task { await enableAndRefresh() }
             } else {
+                refreshTimer?.invalidate()
+                refreshTimer = nil
+                fetchedMeetings = []
                 upcomingMeetings = []
                 removeCalendarNotifications()
             }
@@ -319,7 +348,8 @@ final class CalendarSync: NSObject, ObservableObject {
     func handleNotificationAction(identifier: String, userInfo: [AnyHashable: Any]) {
         guard identifier == "MEETING_JOIN",
               let rawURL = userInfo["joinURL"] as? String,
-              let url = URL(string: rawURL) else { return }
+              let url = URL(string: rawURL),
+              MeetingDetector.isAllowedJoinURL(url) else { return }
         NSWorkspace.shared.open(url)
     }
 
@@ -384,8 +414,10 @@ final class CalendarSync: NSObject, ObservableObject {
         event.attendees?.contains { $0.isCurrentUser && $0.participantStatus == .declined } ?? false
     }
 
-    @objc private func eventStoreChanged() {
-        refresh()
+    @objc nonisolated private func eventStoreChanged() {
+        Task { @MainActor [weak self] in
+            self?.refresh()
+        }
     }
 
     private var isBundledApp: Bool {

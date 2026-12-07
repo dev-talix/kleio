@@ -8,6 +8,7 @@ enum DiagLog {
         .appendingPathComponent("Scribe/diagnostics.log")
     private static let privacyLogVersionKey = "scribeDiagLogPrivacyVersion"
     private static let currentPrivacyLogVersion = 1
+    private static let maxLogSizeBytes: UInt64 = 5_000_000
     private static let sessionStarted: Void = {
         startSession()
     }()
@@ -30,10 +31,7 @@ enum DiagLog {
                 }
             }
 
-            let attributes = try? FileManager.default.attributesOfItem(atPath: path.path)
-            if let size = attributes?[.size] as? Int, size > 5_000_000 {
-                try? FileManager.default.removeItem(at: path)
-            }
+            rotateIfOversized()
             write("=== Scribe session start (pid \(ProcessInfo.processInfo.processIdentifier)) ===")
         }
     }
@@ -54,15 +52,36 @@ enum DiagLog {
         queue.async { write(message) }
     }
 
+    private static func rotateIfOversized() {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: path.path)
+        if let size = attributes?[.size] as? NSNumber, size.uint64Value > maxLogSizeBytes {
+            try? FileManager.default.removeItem(at: path)
+        }
+    }
+
     private static func write(_ message: String) {
         try? FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
         let line = "\(stamp.string(from: Date())) \(message)\n"
+        let data = Data(line.utf8)
         if let handle = FileHandle(forWritingAtPath: path.path) {
-            handle.seekToEndOfFile()
-            handle.write(Data(line.utf8))
-            try? handle.close()
+            var shouldRotate = false
+            do {
+                defer { try? handle.close() }
+                let offset = try handle.seekToEnd()
+                if offset > maxLogSizeBytes {
+                    shouldRotate = true
+                } else {
+                    try handle.write(contentsOf: data)
+                }
+            } catch {
+                return
+            }
+            if shouldRotate {
+                try? FileManager.default.removeItem(at: path)
+                try? data.write(to: path, options: .atomic)
+            }
         } else {
-            try? line.write(to: path, atomically: true, encoding: .utf8)
+            try? data.write(to: path, options: .atomic)
         }
     }
 }
