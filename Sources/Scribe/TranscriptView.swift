@@ -2,6 +2,43 @@ import SwiftUI
 import AppKit
 import AVKit
 
+extension Notification.Name {
+    static let summaryConfigurationDidChange = Notification.Name("KleioSummaryConfigurationDidChange")
+}
+
+/// Filters transcript segments and pinned notes by a case-insensitive query
+/// before merging them into timeline order.
+func filteredTranscriptTimelineRows(
+    segments: [TranscriptSegment],
+    notes: [MeetingNote],
+    search: String
+) -> [TranscriptTimelineRow] {
+    guard !search.isEmpty else {
+        return TranscriptTimelineRow.merged(segments: segments, notes: notes)
+    }
+    let query = search.lowercased()
+    let matchingSegments = segments.filter { $0.text.lowercased().contains(query) }
+    let matchingNotes = notes.filter { $0.text.lowercased().contains(query) }
+    return TranscriptTimelineRow.merged(segments: matchingSegments, notes: matchingNotes)
+}
+
+/// Highlights case-insensitive occurrences of `query` in `text` without
+/// interpreting Markdown or localization formatting tokens.
+func highlightedTranscriptText(_ text: String, query: String) -> AttributedString {
+    var attributed = AttributedString(text)
+    guard !query.isEmpty else { return attributed }
+    var searchStart = text.startIndex
+    while searchStart < text.endIndex,
+          let range = text.range(of: query, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
+        if let attrStart = AttributedString.Index(range.lowerBound, within: attributed),
+           let attrEnd = AttributedString.Index(range.upperBound, within: attributed) {
+            attributed[attrStart..<attrEnd].backgroundColor = Color.yellow.opacity(0.35)
+        }
+        searchStart = range.upperBound
+    }
+    return attributed
+}
+
 /// Chooses visible headings without combining or rewriting transcript segments.
 func transcriptSpeakerGroupStarts(in rows: [TranscriptTimelineRow]) -> Set<UUID> {
     var starts = Set<UUID>()
@@ -47,6 +84,10 @@ struct TranscriptView: View {
     }
 
     @State private var title: String = ""
+    @FocusState private var titleFocused: Bool
+    @State private var summaryConfigured = false
+    @AppStorage("aiProvider") private var aiProvider = SummaryService.Provider.anthropic.rawValue
+    @AppStorage("aiOllamaModel") private var aiOllamaModel = ""
     @State private var transcriptSearch = ""
     @State private var replacementText = ""
     @State private var showFindReplace = false
@@ -80,9 +121,10 @@ struct TranscriptView: View {
     }
 
     private var timelineRows: [TranscriptTimelineRow] {
-        TranscriptTimelineRow.merged(
-            segments: visibleSegments,
-            notes: document.notes ?? []
+        filteredTranscriptTimelineRows(
+            segments: document.segments,
+            notes: document.notes ?? [],
+            search: transcriptSearch
         )
     }
 
@@ -143,6 +185,7 @@ struct TranscriptView: View {
         .task(id: document.id) {
             title = document.title
             selectedTab = hasSummary ? .summary : .transcript
+            summaryConfigured = await Task.detached(priority: .utility) { SummaryService.isConfigured }.value
             do {
                 try DocumentEditing.normalizeSpeakerIdentitiesOnOpen(documentID: document.id, library: library)
             } catch {
@@ -155,6 +198,15 @@ struct TranscriptView: View {
             }
             await playback.load(document: document, folder: library.folder(for: document.id))
         }
+        .onChange(of: selectedTab) { _, _ in refreshSummaryConfigured() }
+        .onChange(of: aiProvider) { _, _ in refreshSummaryConfigured() }
+        .onChange(of: aiOllamaModel) { _, _ in refreshSummaryConfigured() }
+        .onReceive(NotificationCenter.default.publisher(for: .summaryConfigurationDidChange)) { _ in
+            refreshSummaryConfigured()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeMainNotification)) { _ in
+            refreshSummaryConfigured()
+        }
         .sheet(item: $editingSpeaker) { person in
             SpeakerNameSheet(speaker: person, savedPeople: savedPeople.people) { name, savedID, savePerson in
                 try saveSpeakerName(person.id, name: name, savedPersonID: savedID, savePerson: savePerson)
@@ -164,6 +216,7 @@ struct TranscriptView: View {
             selectedTab = .summary
         }
         .onDisappear {
+            if titleFocused { commitTitle() }
             if playback.documentID == document.id { playback.unload() }
         }
         .onChange(of: appState.selection) { _, _ in
@@ -199,7 +252,14 @@ struct TranscriptView: View {
             TextField("Title", text: $title)
                 .textFieldStyle(.plain)
                 .font(.system(size: 22, weight: .semibold))
+                .focused($titleFocused)
                 .onSubmit(commitTitle)
+                .onChange(of: titleFocused) { _, isFocused in
+                    if !isFocused { commitTitle() }
+                }
+                .onChange(of: document.title) { _, newTitle in
+                    if !titleFocused { title = newTitle }
+                }
 
             HStack(spacing: 16) {
                 HStack(spacing: 6) {
@@ -441,6 +501,7 @@ struct TranscriptView: View {
                         case .note(let note):
                             MeetingNoteRow(
                                 note: note,
+                                highlight: transcriptSearch,
                                 onSeek: { playback.seek(to: note.time) },
                                 onEdit: { newText in commitNoteEdit(note.id, text: newText) },
                                 onDelete: { deleteNote(note.id) }
@@ -510,7 +571,7 @@ struct TranscriptView: View {
             } label: {
                 Label("Summarize", systemImage: "sparkles")
             }
-            .help(SummaryService.isConfigured
+            .help(summaryConfigured
                   ? "Generate an AI summary"
                   : "Choose a summary provider in Settings → AI Summaries")
             .disabled(summaryRequestBlocked || document.segments.isEmpty)
@@ -638,6 +699,7 @@ struct TranscriptView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Close people")
                         .help("Close people")
                     }
                     Text("Name a speaker or combine duplicate labels.")
@@ -679,6 +741,7 @@ struct TranscriptView: View {
                                 .menuIndicator(.hidden)
                                 .frame(width: 22)
                                 .disabled(isAnalyzingSpeakers)
+                                .accessibilityLabel("Speaker actions for \(person.name)")
                                 .help("Edit or merge this speaker")
                             }
                         }
@@ -713,6 +776,8 @@ struct TranscriptView: View {
                         .onSubmit(addSpeaker)
                     Button(action: addSpeaker) { Image(systemName: "plus.circle.fill") }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel("Add speaker")
+                        .help("Add speaker")
                         .disabled(newSpeakerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .disabled(isAnalyzingSpeakers)
@@ -751,10 +816,22 @@ struct TranscriptView: View {
     }
 
     private func commitTitle() {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            title = document.title
+            return
+        }
+        title = trimmed
         do {
-            _ = try DocumentEditing.updateTitle(title, documentID: document.id, library: library)
+            _ = try DocumentEditing.updateTitle(trimmed, documentID: document.id, library: library)
         } catch {
             documentEditError = error.localizedDescription
+        }
+    }
+
+    private func refreshSummaryConfigured() {
+        Task {
+            summaryConfigured = await Task.detached(priority: .utility) { SummaryService.isConfigured }.value
         }
     }
 
@@ -960,6 +1037,7 @@ struct SegmentRow: View {
     let onMerge: (UUID) -> Void
 
     @State private var text: String = ""
+    @State private var isEditing = false
     @FocusState private var focused: Bool
 
     private var isMicrophone: Bool { segment.source == .microphone || person?.isMicrophone == true }
@@ -999,16 +1077,34 @@ struct SegmentRow: View {
                 .padding(.bottom, 6)
             }
             HStack(alignment: .firstTextBaseline, spacing: 20) {
-                TextField("", text: $text, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 16))
-                    .lineSpacing(5)
-                    .focused($focused)
-                    .onSubmit { _ = onEdit(text) }
-                    .onChange(of: focused) { _, isFocused in
-                        if !isFocused { _ = onEdit(text) }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if !highlight.isEmpty && !isEditing {
+                    Text(highlightedTranscriptText(text, query: highlight))
+                        .font(.system(size: 16))
+                        .lineSpacing(5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            isEditing = true
+                            DispatchQueue.main.async { focused = true }
+                        }
+                } else {
+                    TextField("", text: $text, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 16))
+                        .lineSpacing(5)
+                        .focused($focused)
+                        .onSubmit {
+                            _ = onEdit(text)
+                            isEditing = false
+                        }
+                        .onChange(of: focused) { _, isFocused in
+                            if !isFocused {
+                                _ = onEdit(text)
+                                isEditing = false
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 Button(action: onSeek) {
                     Text(segment.start.clockString)
                         .font(.system(size: 11).monospacedDigit())
@@ -1071,9 +1167,8 @@ struct SegmentRow: View {
     }
 }
 
-private func speakerTint(_ id: UUID?, isMicrophone: Bool) -> Color {
-    if isMicrophone { return .blue }
-    let light: [NSColor] = [
+private enum SpeakerPalette {
+    private static let light: [NSColor] = [
         .init(srgbRed: 0.48, green: 0.30, blue: 0.66, alpha: 1),
         .init(srgbRed: 0.12, green: 0.43, blue: 0.32, alpha: 1),
         .init(srgbRed: 0.64, green: 0.32, blue: 0.07, alpha: 1),
@@ -1081,7 +1176,7 @@ private func speakerTint(_ id: UUID?, isMicrophone: Bool) -> Color {
         .init(srgbRed: 0.09, green: 0.43, blue: 0.49, alpha: 1),
         .init(srgbRed: 0.31, green: 0.35, blue: 0.62, alpha: 1)
     ]
-    let dark: [NSColor] = [
+    private static let dark: [NSColor] = [
         .init(srgbRed: 0.75, green: 0.64, blue: 0.92, alpha: 1),
         .init(srgbRed: 0.52, green: 0.77, blue: 0.64, alpha: 1),
         .init(srgbRed: 0.89, green: 0.69, blue: 0.43, alpha: 1),
@@ -1089,11 +1184,18 @@ private func speakerTint(_ id: UUID?, isMicrophone: Bool) -> Color {
         .init(srgbRed: 0.46, green: 0.76, blue: 0.81, alpha: 1),
         .init(srgbRed: 0.63, green: 0.67, blue: 0.93, alpha: 1)
     ]
+    static let colors: [Color] = (0..<light.count).map { index in
+        Color(nsColor: NSColor(name: nil) { appearance in
+            Theme.isDark(appearance) ? dark[index] : light[index]
+        })
+    }
+}
+
+private func speakerTint(_ id: UUID?, isMicrophone: Bool) -> Color {
+    if isMicrophone { return .blue }
     let value = (id?.uuidString ?? "").unicodeScalars.reduce(UInt64(5_381)) { ($0 &* 33) &+ UInt64($1.value) }
-    let index = Int(value % UInt64(light.count))
-    return Color(nsColor: NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark[index] : light[index]
-    })
+    let index = Int(value % UInt64(SpeakerPalette.colors.count))
+    return SpeakerPalette.colors[index]
 }
 
 private struct RecordingVideoView: NSViewRepresentable {
@@ -1107,12 +1209,15 @@ private struct RecordingVideoView: NSViewRepresentable {
     }
 
     func updateNSView(_ view: AVPlayerView, context: Context) {
-        view.player = player
+        if view.player !== player {
+            view.player = player
+        }
     }
 }
 
 struct MeetingNoteRow: View {
     let note: MeetingNote
+    var highlight: String = ""
     let onSeek: () -> Void
     let onEdit: (String) -> Bool
     let onDelete: () -> Void
@@ -1143,8 +1248,12 @@ struct MeetingNoteRow: View {
                     .onChange(of: focused) { _, isFocused in
                         if !isFocused { commitEdit() }
                     }
+            } else if highlight.isEmpty {
+                Text(verbatim: note.text)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                Text(LocalizedStringKey(note.text))
+                Text(highlightedTranscriptText(note.text, query: highlight))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -1184,6 +1293,7 @@ struct PlayerBar: View {
             Button { playback.skip(by: -15) } label: {
                 Image(systemName: "gobackward.15")
             }
+            .accessibilityLabel("Back 15 seconds")
             .help("Back 15 seconds")
 
             Button { playback.togglePlay() } label: {
@@ -1191,11 +1301,13 @@ struct PlayerBar: View {
                     .font(.system(size: 26))
                     .foregroundStyle(.primary)
             }
+            .accessibilityLabel(playback.isPlaying ? "Pause" : "Play")
             .help(playback.isPlaying ? "Pause" : "Play")
 
             Button { playback.skip(by: 15) } label: {
                 Image(systemName: "goforward.15")
             }
+            .accessibilityLabel("Forward 15 seconds")
             .help("Forward 15 seconds")
 
             Text("\(playback.currentTime.clockString) / \(playback.duration.clockString)")

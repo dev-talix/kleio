@@ -66,6 +66,7 @@ private struct CallPromptView: View {
                 Spacer(minLength: 0)
                 Button(action: dismiss) { Image(systemName: "xmark").font(.caption.bold()) }
                     .buttonStyle(.plain)
+                    .keyboardShortcut(.cancelAction)
                     .help("Dismiss for this call")
                     .accessibilityLabel("Dismiss for this call")
             }

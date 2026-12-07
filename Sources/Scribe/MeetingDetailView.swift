@@ -5,6 +5,7 @@ struct MeetingDetailView: View {
     @EnvironmentObject private var calendarSync: CalendarSync
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var recording: RecordingSession
+    @EnvironmentObject private var appState: AppState
 
     let meetingID: String
 
@@ -52,6 +53,7 @@ struct MeetingDetailView: View {
     private func actions(for meeting: Meeting) -> some View {
         HStack(spacing: 10) {
             Button {
+                guard !recording.isBusy else { return }
                 if let joinURL = meeting.joinURL {
                     NSWorkspace.shared.open(joinURL)
                 }
@@ -69,12 +71,16 @@ struct MeetingDetailView: View {
                             joinURL: meeting.joinURL
                         )
                     )
+                    if let id = recording.activeDocumentID {
+                        appState.select(document: id)
+                    }
                 }
             } label: {
                 Label("Join & Record", systemImage: "record.circle")
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
+            .disabled(recording.isBusy)
 
             Button("Open in Calendar") {
                 if let calendarURL = URL(string: "ical://") {

@@ -161,6 +161,128 @@ final class WatchFolderManagerTests: XCTestCase {
         XCTAssertEqual(defaults.stringArray(forKey: "watchSeenSignatures")?.count, 1)
     }
 
+    func testPollingTimerRunsOnlyWhenConfiguredWithFolders() async throws {
+        let library = LibraryStore(baseURL: libraryRoot)
+        let queue = makeQueue(library: library)
+        let manager = WatchFolderManager(defaults: defaults)
+
+        manager.configure(library: library, queue: queue, importer: Importer())
+        XCTAssertFalse(manager.isPolling)
+
+        XCTAssertTrue(manager.addFolder(watchDir))
+        XCTAssertTrue(manager.isPolling)
+
+        let folder = try XCTUnwrap(manager.folders.first)
+        manager.removeFolder(folder)
+        XCTAssertFalse(manager.isPolling)
+
+        // Persisted folders start polling as soon as configure runs on next launch.
+        XCTAssertTrue(manager.addFolder(watchDir))
+        let reopened = WatchFolderManager(defaults: defaults)
+        XCTAssertFalse(reopened.isPolling)
+        reopened.configure(library: library, queue: queue, importer: Importer())
+        XCTAssertTrue(reopened.isPolling)
+    }
+
+    func testNoOpScanDoesNotPersistUnchangedSeenSignatures() async throws {
+        let existing = watchDir.appendingPathComponent("existing.wav")
+        try writeAudio(to: existing)
+
+        let library = LibraryStore(baseURL: libraryRoot)
+        let queue = makeQueue(library: library)
+        let manager = WatchFolderManager(defaults: defaults)
+        manager.addFolder(watchDir)
+        manager.configure(library: library, queue: queue, importer: Importer())
+
+        defaults.removeObject(forKey: "watchSeenSignatures")
+        await manager.scanNow()
+        await manager.scanNow()
+        XCTAssertNil(defaults.object(forKey: "watchSeenSignatures"))
+
+        try FileManager.default.removeItem(at: existing)
+        await manager.scanNow()
+        XCTAssertEqual(defaults.stringArray(forKey: "watchSeenSignatures"), [])
+    }
+
+    func testRepeatedImportFailuresStopRetryingUntilFileChangesOrManualRetry() async throws {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() {
+                lock.lock()
+                value += 1
+                lock.unlock()
+            }
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let attempts = Counter()
+        let failingImporter = Importer(copyMedia: { _, _ in
+            attempts.increment()
+            throw NSError(domain: "WatchFolderManagerTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Simulated copy failure"])
+        })
+
+        let library = LibraryStore(baseURL: libraryRoot)
+        let queue = makeQueue(library: library)
+        let manager = WatchFolderManager(defaults: defaults)
+        manager.addFolder(watchDir)
+        manager.configure(library: library, queue: queue, importer: failingImporter)
+
+        let mediaURL = watchDir.appendingPathComponent("broken.wav")
+        try writeAudio(to: mediaURL)
+
+        // Scan 1 registers candidate; scans 2..4 hit the retry cap.
+        for _ in 0..<(WatchFolderManager.maxImportAttempts + 1) {
+            await manager.scanNow()
+        }
+        XCTAssertEqual(attempts.count, WatchFolderManager.maxImportAttempts)
+
+        // Further scans must not loop forever on the same unchanged file.
+        await manager.scanNow()
+        await manager.scanNow()
+        await manager.scanNow()
+        XCTAssertEqual(attempts.count, WatchFolderManager.maxImportAttempts)
+
+        // Updating the file changes its signature and allows a retry after stabilization.
+        try Data(repeating: 0xAB, count: 64).write(to: mediaURL)
+        await manager.scanNow()
+        XCTAssertEqual(attempts.count, WatchFolderManager.maxImportAttempts)
+        await manager.scanNow()
+        XCTAssertEqual(attempts.count, WatchFolderManager.maxImportAttempts + 1)
+
+        // Exhaust retries again, then verify manual retry clears the failed signature.
+        for _ in 0..<WatchFolderManager.maxImportAttempts {
+            await manager.scanNow()
+        }
+        let cappedCount = attempts.count
+        await manager.scanNow()
+        XCTAssertEqual(attempts.count, cappedCount)
+
+        manager.retryFailed()
+        await manager.scanNow()
+        await manager.scanNow()
+        XCTAssertEqual(attempts.count, cappedCount + 1)
+    }
+
+    func testRejectsKleioDataFolders() {
+        let library = LibraryStore(baseURL: libraryRoot)
+        let queue = makeQueue(library: library)
+        let manager = WatchFolderManager(defaults: defaults)
+        manager.configure(library: library, queue: queue, importer: Importer())
+
+        XCTAssertFalse(manager.addFolder(LibraryBackup.supportURL))
+        XCTAssertFalse(manager.addFolder(LibraryStore.baseURL))
+        XCTAssertFalse(manager.addFolder(LibraryStore.baseURL.appendingPathComponent("nested", isDirectory: true)))
+        XCTAssertFalse(manager.addFolder(libraryRoot))
+        XCTAssertFalse(manager.addFolder(libraryRoot.appendingPathComponent("doc-folder", isDirectory: true)))
+        XCTAssertTrue(manager.folders.isEmpty)
+        XCTAssertNotNil(manager.folderError)
+    }
+
     private func makeQueue(library: LibraryStore) -> TranscriptionQueue {
         let queue = TranscriptionQueue(
             transcriber: StubTranscriptionEngine(),

@@ -217,20 +217,29 @@ struct SidebarView: View {
         let calendar = Calendar.current
         let now = Date()
         let previousWeekStart = calendar.date(byAdding: .day, value: -7, to: calendar.startOfDay(for: now)) ?? now
-        let documents = filtered.sorted { $0.createdAt > $1.createdAt }
+
+        var today: [ScribeDocument] = []
+        var yesterday: [ScribeDocument] = []
+        var previous7Days: [ScribeDocument] = []
+        var older: [ScribeDocument] = []
+
+        for document in filtered {
+            if calendar.isDateInToday(document.createdAt) {
+                today.append(document)
+            } else if calendar.isDateInYesterday(document.createdAt) {
+                yesterday.append(document)
+            } else if document.createdAt >= previousWeekStart {
+                previous7Days.append(document)
+            } else {
+                older.append(document)
+            }
+        }
 
         return [
-            DocumentGroup(title: "Today", documents: documents.filter { calendar.isDateInToday($0.createdAt) }),
-            DocumentGroup(title: "Yesterday", documents: documents.filter { calendar.isDateInYesterday($0.createdAt) }),
-            DocumentGroup(
-                title: "Previous 7 Days",
-                documents: documents.filter {
-                    !calendar.isDateInToday($0.createdAt) &&
-                    !calendar.isDateInYesterday($0.createdAt) &&
-                    $0.createdAt >= previousWeekStart
-                }
-            ),
-            DocumentGroup(title: "Older", documents: documents.filter { $0.createdAt < previousWeekStart })
+            DocumentGroup(title: "Today", documents: today),
+            DocumentGroup(title: "Yesterday", documents: yesterday),
+            DocumentGroup(title: "Previous 7 Days", documents: previous7Days),
+            DocumentGroup(title: "Older", documents: older)
         ].filter { !$0.documents.isEmpty }
     }
 
@@ -476,7 +485,7 @@ struct HomeView: View {
                 quickActions
 
                 if calendarSync.isEnabled && calendarSync.upcomingMeetings.contains(where: {
-                    Calendar.current.isDateInToday($0.start)
+                    $0.isMeeting && Calendar.current.isDateInToday($0.start)
                 }) {
                     VStack(alignment: .leading, spacing: 10) {
                         sectionTitle("Up next")
@@ -902,7 +911,7 @@ struct RecentDocumentCard: View {
                     Text(document.title)
                         .font(.system(size: 15, weight: .semibold))
                         .lineLimit(1)
-                    Text(document.segments.isEmpty ? "Transcript will appear here when processing finishes." : document.fullText)
+                    Text(previewText)
                         .font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Text("\(document.createdAt.formatted(date: .abbreviated, time: .shortened)) · \(document.duration.clockString) · \(statusLabel)")
@@ -933,6 +942,13 @@ struct RecentDocumentCard: View {
             }
             .disabled(document.status == .recording || (recording.activeDocumentID == document.id || recording.pendingSaveDocumentID == document.id))
         }
+    }
+
+    private var previewText: String {
+        guard !document.segments.isEmpty else {
+            return "Transcript will appear here when processing finishes."
+        }
+        return document.segments.prefix(6).map(\.text).joined(separator: " ")
     }
 
     private var statusLabel: String {

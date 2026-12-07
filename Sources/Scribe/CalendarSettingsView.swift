@@ -43,7 +43,9 @@ struct CalendarSettingsView: View {
                     Text("Calendar access is not available.")
                         .foregroundStyle(.secondary)
                     Button("Open Calendar Privacy Settings") {
-                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars")!)
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") {
+                            NSWorkspace.shared.open(url)
+                        }
                     }
                 }
             } header: {
