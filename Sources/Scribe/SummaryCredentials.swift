@@ -99,14 +99,15 @@ struct SummarySettings {
         guard provider.usesAPIKey else { return "" }
         migrateLegacyModel()
         if legacyProvider == provider { try migrateLegacyKey(to: provider) }
-        return try credentials.apiKey(for: provider) ?? ""
+        let stored = try credentials.apiKey(for: provider) ?? ""
+        return try Self.sanitizedAPIKey(stored)
     }
 
     func saveAPIKey(_ key: String, for provider: SummaryService.Provider) throws {
         guard provider.usesAPIKey else { return }
         // Capture ownership before a save can change or remove legacy settings.
         let owner = legacyProvider
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = try Self.sanitizedAPIKey(key)
         try credentials.saveAPIKey(trimmed, for: provider)
         // A deliberate replacement also completes migration for this vendor.
         if owner == provider { defaults.removeObject(forKey: "aiAPIKey") }
@@ -114,13 +115,17 @@ struct SummarySettings {
 
     func migrateLegacySettings() throws {
         migrateLegacyModel()
-        guard !(defaults.string(forKey: "aiAPIKey") ?? "").isEmpty else { return }
+        let rawLegacy = defaults.string(forKey: "aiAPIKey") ?? ""
+        if rawLegacy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !rawLegacy.isEmpty { defaults.removeObject(forKey: "aiAPIKey") }
+            return
+        }
         guard let owner = legacyProvider else { throw MigrationError.unknownProvider }
         try migrateLegacyKey(to: owner)
     }
 
     var needsLegacyProvider: Bool {
-        !(defaults.string(forKey: "aiAPIKey") ?? "").isEmpty && legacyProvider == nil
+        !(defaults.string(forKey: "aiAPIKey") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && legacyProvider == nil
     }
 
     func assignLegacySettings(to provider: SummaryService.Provider) throws {
@@ -160,14 +165,23 @@ struct SummarySettings {
         defaults.removeObject(forKey: "aiModel")
     }
 
+    private static func sanitizedAPIKey(_ key: String) throws -> String {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" }) else {
+            throw ValidationError.invalidAPIKey
+        }
+        return trimmed
+    }
+
     private func migrateLegacyKey(to owner: SummaryService.Provider) throws {
         guard let legacyKey = defaults.string(forKey: "aiAPIKey") else { return }
-        if legacyKey.isEmpty {
+        let trimmed = legacyKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
             defaults.removeObject(forKey: "aiAPIKey")
             return
         }
         if (try credentials.apiKey(for: owner) ?? "").isEmpty {
-            try credentials.saveAPIKey(legacyKey, for: owner)
+            try credentials.saveAPIKey(try Self.sanitizedAPIKey(trimmed), for: owner)
         }
         // Never remove the plaintext copy after a failed Keychain operation.
         defaults.removeObject(forKey: "aiAPIKey")
@@ -191,6 +205,17 @@ struct SummarySettings {
             case .appleIntelligence: return true
             case .ollama: return !model.isEmpty
             case .claudeCode, .codex, .cursor: return provider.subscriptionCLI?.executableURL() != nil
+            }
+        }
+    }
+
+    enum ValidationError: LocalizedError, Equatable {
+        case invalidAPIKey
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidAPIKey:
+                return "API keys can't contain line breaks. Paste a single-line key in Settings → AI Summaries."
             }
         }
     }

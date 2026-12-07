@@ -3,9 +3,11 @@ import Foundation
 /// Small client for an Ollama server running on this Mac.
 struct OllamaClient {
     static let defaultBaseURL = URL(string: "http://localhost:11434")!
+    static let defaultContextSize = 8_192
 
     enum ClientError: LocalizedError, Equatable {
         case unavailable
+        case timedOut
         case httpStatus(Int, String)
         case invalidResponse
         case incompleteResponse
@@ -14,6 +16,8 @@ struct OllamaClient {
             switch self {
             case .unavailable:
                 return "Ollama is not running. Start Ollama, then try again."
+            case .timedOut:
+                return "Ollama timed out before finishing the summary. Try a shorter prompt or a smaller model."
             case .httpStatus(let status, let detail):
                 return detail.isEmpty
                     ? "Ollama returned HTTP \(status)."
@@ -112,13 +116,14 @@ struct OllamaClient {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(["model": model])
-        let (data, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200,
-              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let info = json["model_info"] as? [String: Any],
+        let data = try await perform(request)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ClientError.invalidResponse
+        }
+        guard let info = json["model_info"] as? [String: Any],
               let context = info.filter({ $0.key.hasSuffix(".context_length") })
                 .compactMap({ $0.value as? Int }).filter({ $0 > 0 }).min() else {
-            throw ClientError.invalidResponse
+            return Self.defaultContextSize
         }
         return context
     }
@@ -177,6 +182,15 @@ struct OllamaClient {
         request.timeoutInterval = timeout
         request.httpBody = try JSONEncoder().encode(body)
 
+        let data = try await perform(request)
+        do {
+            return try JSONDecoder().decode(GenerateResponse.self, from: data)
+        } catch {
+            throw ClientError.invalidResponse
+        }
+    }
+
+    private func perform(_ request: URLRequest) async throws -> Data {
         do {
             let (data, response) = try await session.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
@@ -188,15 +202,20 @@ struct OllamaClient {
                     String(data: data, encoding: .utf8) ?? ""
                 )
             }
-            do {
-                return try JSONDecoder().decode(GenerateResponse.self, from: data)
-            } catch {
-                throw ClientError.invalidResponse
-            }
+            return data
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let error as ClientError {
             throw error
-        } catch is URLError {
-            throw ClientError.unavailable
+        } catch let error as URLError {
+            switch error.code {
+            case .cancelled:
+                throw CancellationError()
+            case .timedOut:
+                throw ClientError.timedOut
+            default:
+                throw ClientError.unavailable
+            }
         } catch {
             throw ClientError.unavailable
         }
