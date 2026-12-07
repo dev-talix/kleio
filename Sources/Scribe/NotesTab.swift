@@ -126,7 +126,7 @@ private struct NoteTabRow: View {
                         if !isFocused { commitEdit() }
                     }
             } else {
-                Text(LocalizedStringKey(note.text))
+                Text(verbatim: note.text)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -147,6 +147,13 @@ private struct NoteTabRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 10).fill(Theme.cardBackground))
         .onHover { isHovered = $0 }
+        .contextMenu {
+            Button("Edit") {
+                isEditing = true
+                DispatchQueue.main.async { focused = true }
+            }
+            Button("Delete", role: .destructive, action: onDelete)
+        }
         .onAppear { text = note.text }
         .onChange(of: note.text) { _, newValue in
             if !focused { text = newValue }

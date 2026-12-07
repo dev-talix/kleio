@@ -168,6 +168,7 @@ struct ReplacementSettings: View {
                             Image(systemName: "minus.circle")
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel("Remove replacement")
                         .help("Remove this replacement")
                     }
                 }
@@ -183,6 +184,8 @@ struct ReplacementSettings: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
+                    .accessibilityLabel("Import or export replacements")
+                    .help("Import or export replacements")
                     Button {
                         replacements.addRule()
                     } label: {
@@ -245,6 +248,7 @@ struct WatchFolderSettings: View {
                             Image(systemName: "arrow.forward.circle")
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel("Open \(folder.url.lastPathComponent) in Finder")
                         .help("Open in Finder")
                         Button(role: .destructive) {
                             watcher.removeFolder(folder)
@@ -252,8 +256,14 @@ struct WatchFolderSettings: View {
                             Image(systemName: "minus.circle")
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel("Stop watching \(folder.url.lastPathComponent)")
                         .help("Stop watching this folder")
                     }
+                }
+                if let error = watcher.folderError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
             } header: {
                 HStack {
@@ -652,6 +662,7 @@ struct ModelRow: View {
                             Image(systemName: "trash")
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel("Delete \(model.displayName)")
                         .help("Delete \(model.displayName)")
                         .disabled(isSelected && modelManager.downloadedVariants.count == 1)
                     }
@@ -705,6 +716,9 @@ struct AISettings: View {
 
     private var privacyNote: String {
         if let cli = selectedProvider.subscriptionCLI {
+            if cli == .cursor {
+                return "Summaries run the Cursor CLI on this Mac in sandboxed read-only ask mode (--mode ask); user-configured MCP tools may still be available. The transcript goes to \(cli.company) and counts toward your subscription's usage limits."
+            }
             return "Summaries run the \(cli.displayName) CLI on this Mac with its tools turned off. The transcript goes to \(cli.company) and counts toward your subscription's usage limits."
         }
         return selectedProvider == .appleIntelligence || selectedProvider == .ollama
@@ -848,6 +862,7 @@ struct AISettings: View {
     private func saveAPIKey() {
         do {
             try summarySettings.saveAPIKey(apiKeyDraft, for: selectedProvider)
+            NotificationCenter.default.post(name: .summaryConfigurationDidChange, object: nil)
             loadAPIKey()
         } catch {
             credentialError = "The API key wasn't saved. \(error.localizedDescription)"

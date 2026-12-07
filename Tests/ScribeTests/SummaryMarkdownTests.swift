@@ -33,4 +33,41 @@ final class SummaryMarkdownTests: XCTestCase {
         XCTAssertEqual(SummaryMarkdown.blocks("#hashtag and 100% done"), [.paragraph("#hashtag and 100% done")])
         XCTAssertEqual(SummaryMarkdown.blocks("  \n\n"), [])
     }
+
+    func testParsesHorizontalRulesAndBlockquotes() {
+        let markdown = """
+        > First quoted line
+        > second quoted line
+
+        ---
+        ***
+        ___
+        - - -
+        - Regular bullet
+        """
+        XCTAssertEqual(SummaryMarkdown.blocks(markdown), [
+            .blockquote("First quoted line second quoted line"),
+            .horizontalRule,
+            .horizontalRule,
+            .horizontalRule,
+            .horizontalRule,
+            .bullet(indent: 0, text: "Regular bullet"),
+        ])
+        XCTAssertEqual(SummaryMarkdown.cachedBlocks(markdown), SummaryMarkdown.blocks(markdown))
+    }
+
+    func testSummaryMarkdownViewEqualityFollowsInputs() {
+        XCTAssertEqual(
+            SummaryMarkdownView(markdown: "## Summary\nDone.", fontSize: 13),
+            SummaryMarkdownView(markdown: "## Summary\nDone.", fontSize: 13)
+        )
+        XCTAssertNotEqual(
+            SummaryMarkdownView(markdown: "## Summary\nDone.", fontSize: 13),
+            SummaryMarkdownView(markdown: "## Summary\nChanged.", fontSize: 13)
+        )
+        XCTAssertNotEqual(
+            SummaryMarkdownView(markdown: "## Summary\nDone.", fontSize: 13),
+            SummaryMarkdownView(markdown: "## Summary\nDone.", fontSize: 15)
+        )
+    }
 }

@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import Scribe
 
@@ -37,5 +38,46 @@ final class TranscriptReadingLayoutTests: XCTestCase {
 
         XCTAssertEqual(transcriptSpeakerGroupStarts(in: rows), [first.id, other.id])
         XCTAssertEqual(rows, [.segment(first), .segment(second), .segment(other)])
+    }
+
+    func testTranscriptSearchFiltersBothSegmentsAndNotes() {
+        let segment1 = TranscriptSegment(start: 0, end: 2, text: "We should ship the release.", source: .system, speaker: "Jordan")
+        let segment2 = TranscriptSegment(start: 4, end: 6, text: "Sounds good to me.", source: .microphone, speaker: "Me")
+        let note1 = MeetingNote(time: 3, text: "Check release_notes %@ formatting")
+        let note2 = MeetingNote(time: 7, text: "Unrelated reminder")
+
+        let unfiltered = filteredTranscriptTimelineRows(segments: [segment1, segment2], notes: [note1, note2], search: "")
+        XCTAssertEqual(unfiltered, [.segment(segment1), .note(note1), .segment(segment2), .note(note2)])
+
+        let matchingBoth = filteredTranscriptTimelineRows(segments: [segment1, segment2], notes: [note1, note2], search: "RELEASE")
+        XCTAssertEqual(matchingBoth, [.segment(segment1), .note(note1)])
+
+        let matchingNoteOnly = filteredTranscriptTimelineRows(segments: [segment1, segment2], notes: [note1, note2], search: "reminder")
+        XCTAssertEqual(matchingNoteOnly, [.note(note2)])
+
+        let noMatches = filteredTranscriptTimelineRows(segments: [segment1, segment2], notes: [note1, note2], search: "nonexistent")
+        XCTAssertTrue(noMatches.isEmpty)
+    }
+
+    func testHighlightedTranscriptTextMarksCaseInsensitiveMatchesPreservingVerbatimText() {
+        let source = "Check foo_bar and %@ plus FOO_BAR."
+        let highlighted = highlightedTranscriptText(source, query: "foo_bar")
+        XCTAssertEqual(String(highlighted.characters), source)
+
+        let highlightedRuns = highlighted.runs.filter { $0.backgroundColor != nil }
+        XCTAssertEqual(highlightedRuns.count, 2)
+        XCTAssertEqual(highlightedRuns.map { String(highlighted[$0.range].characters) }, ["foo_bar", "FOO_BAR"])
+    }
+
+    func testThemeRecognizesHighContrastDarkAppearance() throws {
+        let dark = try XCTUnwrap(NSAppearance(named: .darkAqua))
+        let highContrastDark = try XCTUnwrap(NSAppearance(named: .accessibilityHighContrastDarkAqua))
+        let light = try XCTUnwrap(NSAppearance(named: .aqua))
+        let highContrastLight = try XCTUnwrap(NSAppearance(named: .accessibilityHighContrastAqua))
+
+        XCTAssertTrue(Theme.isDark(dark))
+        XCTAssertTrue(Theme.isDark(highContrastDark))
+        XCTAssertFalse(Theme.isDark(light))
+        XCTAssertFalse(Theme.isDark(highContrastLight))
     }
 }
