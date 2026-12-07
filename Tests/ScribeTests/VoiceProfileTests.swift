@@ -15,9 +15,46 @@ final class VoiceProfileTests: XCTestCase {
 
         XCTAssertEqual(updated.count, 2)
         XCTAssertEqual(updated[0], [0, 1])
-        let expected = VoiceProfileStore.normalized([2.8 / 3, 0.2 / 3])
+        let normalizedAdding = VoiceProfileStore.normalized([0.8, 0.2])
+        let expected = VoiceProfileStore.normalized([(2 + normalizedAdding[0]) / 3, normalizedAdding[1] / 3])
         XCTAssertEqual(updated[1][0], expected[0], accuracy: 0.0001)
         XCTAssertEqual(updated[1][1], expected[1], accuracy: 0.0001)
+    }
+
+    func testCloseCentroidNormalizesUnscaledEmbeddingAndChecksDimensions() {
+        let centroids: [[Float]] = [[1, 0]]
+        let unscaled = VoiceProfileStore.updatedCentroids(centroids, sampleCount: 2, adding: [80, 20])
+        let scaled = VoiceProfileStore.updatedCentroids(centroids, sampleCount: 2, adding: [0.8, 0.2])
+
+        XCTAssertEqual(unscaled.count, 1)
+        XCTAssertEqual(unscaled[0][0], scaled[0][0], accuracy: 0.0001)
+        XCTAssertEqual(unscaled[0][1], scaled[0][1], accuracy: 0.0001)
+
+        // Mismatched dimension must not merge with an existing centroid
+        let mismatched = VoiceProfileStore.updatedCentroids([[1, 0]], sampleCount: 2, adding: [1, 0, 0])
+        XCTAssertEqual(mismatched.count, 2)
+        XCTAssertEqual(mismatched[0], [1, 0])
+        XCTAssertEqual(mismatched[1], [1, 0, 0])
+    }
+
+    @MainActor
+    func testCorruptVoiceProfilesFileIsNotOverwritten() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("VoiceProfileTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("voice-profiles.json")
+        let corruptPayload = "{not valid json"
+        try corruptPayload.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let store = VoiceProfileStore(fileURL: fileURL)
+        XCTAssertTrue(store.profiles.isEmpty)
+
+        store.learn(name: "Alice", embedding: [1, 0, 0])
+        store.delete(name: "Alice")
+
+        XCTAssertTrue(store.profiles.isEmpty)
+        XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), corruptPayload)
     }
 
     func testFourthDistinctCentroidEvictsOldest() {

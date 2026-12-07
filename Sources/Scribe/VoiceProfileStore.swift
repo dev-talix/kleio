@@ -31,6 +31,7 @@ final class VoiceProfileStore: ObservableObject {
     @Published private(set) var profiles: [VoiceProfile] = []
 
     private let fileURL: URL
+    private var couldNotLoad = false
 
     init() {
         fileURL = Self.defaultFileURL
@@ -49,7 +50,7 @@ final class VoiceProfileStore: ObservableObject {
     }
 
     func learn(name proposedName: String, embedding: [Float]) {
-        guard isRecognitionEnabled, Self.isValid(embedding: embedding) else { return }
+        guard !couldNotLoad, isRecognitionEnabled, Self.isValid(embedding: embedding) else { return }
         let name = proposedName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
 
@@ -76,7 +77,7 @@ final class VoiceProfileStore: ObservableObject {
 
     func match(embedding: [Float]) -> (name: String, distance: Float)? {
         guard isRecognitionEnabled, Self.isValid(embedding: embedding) else {
-            DiagLog.log("voice match name %@ distance %.4f decision no", "none", Float.infinity)
+            DiagLog.log("voice match distance %.4f decision no", Float.infinity)
             return nil
         }
 
@@ -84,7 +85,7 @@ final class VoiceProfileStore: ObservableObject {
             profile.centroids.map { (name: profile.name, distance: Self.cosineDistance(embedding, $0)) }
         }
         guard let best = candidates.min(by: { $0.distance < $1.distance }) else {
-            DiagLog.log("voice match name %@ distance %.4f decision no", "none", Float.infinity)
+            DiagLog.log("voice match distance %.4f decision no", Float.infinity)
             return nil
         }
 
@@ -94,16 +95,18 @@ final class VoiceProfileStore: ObservableObject {
         case .suggest: decision = "suggested"
         case .none: decision = "no"
         }
-        DiagLog.log("voice match name %@ distance %.4f decision %@", best.name, best.distance, decision)
+        DiagLog.log("voice match distance %.4f decision %@", best.distance, decision)
         return best
     }
 
     func delete(name: String) {
+        guard !couldNotLoad else { return }
         profiles.removeAll { Self.namesMatch($0.name, name) }
         save()
     }
 
     func renameProfile(from oldName: String, to proposedName: String) {
+        guard !couldNotLoad else { return }
         let newName = proposedName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !newName.isEmpty,
               let sourceIndex = profileIndex(named: oldName) else { return }
@@ -156,16 +159,18 @@ final class VoiceProfileStore: ObservableObject {
         adding embedding: [Float]
     ) -> [[Float]] {
         guard isValid(embedding: embedding) else { return centroids }
+        let normalizedEmbedding = normalized(embedding)
         var result = centroids.filter { isValid(embedding: $0) }
-        if let matchIndex = result.indices.min(by: {
-            cosineDistance(result[$0], embedding) < cosineDistance(result[$1], embedding)
-        }), cosineDistance(result[matchIndex], embedding) < centroidMergeDistanceThreshold {
-            let existing = result[matchIndex]
+        let compatibleIndices = result.indices.filter { result[$0].count == normalizedEmbedding.count }
+        if let matchIndex = compatibleIndices.min(by: {
+            cosineDistance(result[$0], normalizedEmbedding) < cosineDistance(result[$1], normalizedEmbedding)
+        }), cosineDistance(result[matchIndex], normalizedEmbedding) < centroidMergeDistanceThreshold {
+            let existing = normalized(result[matchIndex])
             let weight = Float(max(1, min(sampleCount, maximumAverageWeight)))
-            let averaged = zip(existing, embedding).map { ($0 * weight + $1) / (weight + 1) }
+            let averaged = zip(existing, normalizedEmbedding).map { ($0 * weight + $1) / (weight + 1) }
             result[matchIndex] = normalized(averaged)
         } else {
-            result.append(normalized(embedding))
+            result.append(normalizedEmbedding)
         }
         return Array(result.suffix(maximumCentroids))
     }
@@ -200,10 +205,11 @@ final class VoiceProfileStore: ObservableObject {
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL) else { return }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         do {
+            let data = try Data(contentsOf: fileURL)
             profiles = try decoder.decode([VoiceProfile].self, from: data).map { profile in
                 var profile = profile
                 profile.centroids = Array(profile.centroids.suffix(Self.maximumCentroids))
@@ -211,11 +217,14 @@ final class VoiceProfileStore: ObservableObject {
             }
             sortProfiles()
         } catch {
+            profiles = []
+            couldNotLoad = true
             DiagLog.log("failed to load voice profiles: %@", error.localizedDescription)
         }
     }
 
     private func save() {
+        guard !couldNotLoad else { return }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

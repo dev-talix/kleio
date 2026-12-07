@@ -32,6 +32,47 @@ enum ExportFormat: String, CaseIterable, Identifiable {
     }
 }
 
+struct ExportedDocument: Codable, Equatable {
+    struct Segment: Codable, Equatable {
+        var start: TimeInterval
+        var end: TimeInterval
+        var speaker: String?
+        var text: String
+        var source: AudioSource
+    }
+
+    var title: String
+    var createdAt: Date
+    var duration: TimeInterval
+    var language: String?
+    var modelUsed: String?
+    var summary: String?
+    var summaryIsStale: Bool?
+    var notes: [MeetingNote]?
+    var segments: [Segment]
+
+    init(document doc: ScribeDocument) {
+        self.title = doc.title
+        self.createdAt = doc.createdAt
+        self.duration = doc.duration
+        self.language = doc.language
+        self.modelUsed = doc.modelUsed
+        self.summary = doc.summary
+        self.summaryIsStale = doc.summaryIsStale
+        self.notes = doc.notes
+        self.segments = doc.segments.map { seg in
+            let resolvedSpeaker = doc.speakerName(for: seg)
+            return Segment(
+                start: seg.start,
+                end: seg.end,
+                speaker: resolvedSpeaker.isEmpty ? nil : resolvedSpeaker,
+                text: seg.text,
+                source: seg.source
+            )
+        }
+    }
+}
+
 enum Exporter {
     static func render(_ doc: ScribeDocument, as format: ExportFormat) -> String {
         switch format {
@@ -49,7 +90,8 @@ enum Exporter {
     static func exportWithPanel(_ doc: ScribeDocument, format: ExportFormat) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format.contentType]
-        panel.nameFieldStringValue = sanitizedFileName(doc.title) + "." + format.rawValue
+        let base = sanitizedFileName(doc.title)
+        panel.nameFieldStringValue = (base.isEmpty ? "Transcript" : base) + "." + format.rawValue
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
@@ -95,9 +137,28 @@ enum Exporter {
     }
 
     static func sanitizedFileName(_ name: String) -> String {
-        name.components(separatedBy: CharacterSet(charactersIn: "/\\:?%*|\"<>"))
+        let withoutControlChars = String(name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+        var cleaned = withoutControlChars
+            .components(separatedBy: CharacterSet(charactersIn: "/\\:?%*|\"<>"))
             .joined(separator: "-")
             .trimmingCharacters(in: .whitespaces)
+        while let first = cleaned.first, first == "." || first.isWhitespace {
+            cleaned.removeFirst()
+        }
+        cleaned = cleaned.trimmingCharacters(in: .whitespaces)
+        let maxUTF8Bytes = 199
+        if cleaned.utf8.count > maxUTF8Bytes {
+            var truncated = ""
+            var byteCount = 0
+            for character in cleaned {
+                let charBytes = character.utf8.count
+                if byteCount + charBytes > maxUTF8Bytes { break }
+                truncated.append(character)
+                byteCount += charBytes
+            }
+            cleaned = truncated.trimmingCharacters(in: .whitespaces)
+        }
+        return cleaned
     }
 
     private static func speakerPrefix(_ seg: TranscriptSegment, in doc: ScribeDocument) -> String {
@@ -127,7 +188,7 @@ enum Exporter {
         out += "- **Duration:** \(doc.duration.clockString)\n"
         if let model = doc.modelUsed { out += "- **Model:** \(model)\n" }
         out += "\n"
-        if let summary = doc.summary, !summary.isEmpty {
+        if let summary = doc.summary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let heading = doc.summaryIsStale == true ? "Summary (out of date)" : "Summary"
             out += "## \(heading)\n\n\(summary)\n\n"
         }
@@ -162,7 +223,12 @@ enum Exporter {
             }
         }.joined(separator: "\n")
         let summaryHeading = doc.summaryIsStale == true ? "Summary (out of date)" : "Summary"
-        let summary = doc.summary.map { "<section><h2>\(summaryHeading)</h2><p>\(escape($0).replacingOccurrences(of: "\n", with: "<br>"))</p></section>" } ?? ""
+        let summary: String
+        if let text = doc.summary, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            summary = "<section><h2>\(summaryHeading)</h2><p>\(escape(text).replacingOccurrences(of: "\n", with: "<br>"))</p></section>"
+        } else {
+            summary = ""
+        }
         return """
         <!doctype html>
         <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
@@ -173,20 +239,47 @@ enum Exporter {
         """
     }
 
+    private static func sanitizeSubtitleText(_ text: String) -> String {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        return normalized
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .map { String($0).replacingOccurrences(of: "-->", with: "--&gt;") }
+            .joined(separator: "\n")
+    }
+
     private static func srt(_ doc: ScribeDocument) -> String {
         doc.segments.enumerated().map { index, seg in
-            "\(index + 1)\n\(seg.start.srtString) --> \(seg.end.srtString)\n\(speakerPrefix(seg, in: doc))\(seg.text)\n"
+            let cueText = sanitizeSubtitleText("\(speakerPrefix(seg, in: doc))\(seg.text)")
+            return "\(index + 1)\n\(seg.start.srtString) --> \(seg.end.srtString)\n\(cueText)\n"
         }.joined(separator: "\n")
     }
 
     private static func vtt(_ doc: ScribeDocument) -> String {
         "WEBVTT\n\n" + doc.segments.map { seg in
-            "\(seg.start.vttString) --> \(seg.end.vttString)\n\(speakerPrefix(seg, in: doc))\(seg.text)\n"
+            let cueText = sanitizeSubtitleText("\(speakerPrefix(seg, in: doc))\(seg.text)")
+            return "\(seg.start.vttString) --> \(seg.end.vttString)\n\(cueText)\n"
         }.joined(separator: "\n")
     }
 
     private static func csv(_ doc: ScribeDocument) -> String {
-        func quote(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+        let formulaPrefixes: Set<Character> = ["=", "+", "-", "@", "\t", "\r"]
+        func neutralizeFormula(_ s: String) -> String {
+            if let first = s.first, formulaPrefixes.contains(first) {
+                return "'" + s
+            }
+            if let trimmedFirst = s.trimmingCharacters(in: .whitespacesAndNewlines).first,
+               formulaPrefixes.contains(trimmedFirst) {
+                return "'" + s
+            }
+            return s
+        }
+        func quote(_ s: String) -> String {
+            let safe = neutralizeFormula(s)
+            return "\"" + safe.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        }
         var out = "start,end,speaker,text\n"
         for seg in doc.segments {
             let speaker = doc.speakerName(for: seg)
@@ -199,7 +292,8 @@ enum Exporter {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(doc), let text = String(data: data, encoding: .utf8) else {
+        let exported = ExportedDocument(document: doc)
+        guard let data = try? encoder.encode(exported), let text = String(data: data, encoding: .utf8) else {
             return "{}"
         }
         return text
