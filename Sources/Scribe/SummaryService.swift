@@ -94,7 +94,7 @@ enum SummaryService {
     ## Summary
     Write 2-3 sentences on the purpose of the conversation and where it ended up.
     ## Key points
-    Use bullets grouped by topic, in the order discussed. Keep specific names, numbers, dates, tools, and problems. Use the terms the speakers used and don't expand acronyms they didn't expand.
+    Use bullets grouped by topic, in the order discussed. Start each bullet with the exact bracketed timestamp of the relevant source line if available. Never invent timestamps. Keep specific names, numbers, dates, tools, and problems. Use the terms the speakers used and don't expand acronyms they didn't expand.
     ## Decisions
     Use bullets for agreements the participants reached, preserving conditions. Omit this section if there are none.
     ## Action items

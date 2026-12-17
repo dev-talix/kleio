@@ -4,6 +4,40 @@ import WhisperKit
 @testable import Scribe
 
 final class SpeakerAnalysisTests: XCTestCase {
+    func testUnavailableVoiceSampleKeepsASingleSpeakerCallUsable() async {
+        let doc = ScribeDocument(title: "Call", kind: .recording, status: .ready,
+                                 tracks: [AudioTrack(source: .system, fileName: "call.wav")],
+                                 segments: [TranscriptSegment(start: 0, end: 8, text: "Hello", source: .system)],
+                                 expectedRemoteSpeakerCount: 1)
+        let result = await SpeakerAnalysis.run(doc, folder: URL(fileURLWithPath: "/unused"),
+                                               model: .community1, analyzeImports: false, sampleSingleVoice: true) { _, _, _ in
+            throw CocoaError(.fileReadUnknown)
+        }
+        let updated = SpeakerAnalysis.applying(result, to: doc, basedOn: doc)
+        XCTAssertEqual(updated.speakerAnalysisStatus, .complete)
+        XCTAssertNil(updated.speakerAnalysisError)
+        XCTAssertEqual(updated.speakerModelUsed, "single-remote-speaker")
+        XCTAssertEqual(updated.segments.first?.speaker, "Speaker 1")
+        XCTAssertNil(updated.speakerVoiceprints)
+    }
+
+    func testSingleSpeakerSamplingKeepsLegacyNameAndMakesVoiceAvailable() async throws {
+        var doc = ScribeDocument(title: "Old call", kind: .recording, status: .ready,
+                                 tracks: [AudioTrack(source: .system, fileName: "call.wav")],
+                                 segments: [TranscriptSegment(start: 1, end: 6, text: "Hello", source: .system, speaker: "Alex")],
+                                 expectedRemoteSpeakerCount: 1)
+        doc.normalizeSpeakerIdentities()
+        let analysis = await SpeakerAnalysis.run(doc, folder: URL(fileURLWithPath: "/unused"),
+                                                 model: .community1, analyzeImports: false, sampleSingleVoice: true) { _, _, count in
+            XCTAssertEqual(count, 1)
+            return SpeakerDiarization(intervals: [SpeakerInterval(speakerID: "0", start: 1, end: 6)],
+                                      voiceprints: ["0": [1, 0]], speakerLabels: ["0": "Speaker 1"])
+        }
+        let result = SpeakerAnalysis.applying(analysis, to: doc, basedOn: doc)
+        XCTAssertEqual(result.segments, doc.segments)
+        XCTAssertEqual(result.voiceSample(for: try XCTUnwrap(doc.speakers?.first)), [1, 0])
+    }
+
     func testAutomaticLanguageAndWordTimingAreExplicitDecodingOptions() {
         let automatic = Transcriber.decodingOptions(language: nil, translate: false, model: "small")
         XCTAssertTrue(automatic.detectLanguage)

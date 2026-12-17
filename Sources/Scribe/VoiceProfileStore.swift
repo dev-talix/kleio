@@ -7,6 +7,7 @@ struct VoiceProfile: Codable, Identifiable, Hashable {
     var centroids: [[Float]]
     var sampleCount: Int
     var updatedAt: Date
+    var enrolled: Bool?
 
     var id: String { name }
 }
@@ -29,80 +30,71 @@ final class VoiceProfileStore: ObservableObject {
     nonisolated static let maximumAverageWeight = 20
 
     @Published private(set) var profiles: [VoiceProfile] = []
+    @Published private(set) var lastError: String?
+
+    var hasRememberedVoices: Bool { isRecognitionEnabled && profiles.contains { $0.enrolled == true } }
 
     private let fileURL: URL
+    private let defaults: UserDefaults
     private var couldNotLoad = false
 
-    init() {
-        fileURL = Self.defaultFileURL
-        load()
-    }
-
-    init(fileURL: URL) {
+    init(fileURL: URL = VoiceProfileStore.defaultFileURL, defaults: UserDefaults = .standard) {
         self.fileURL = fileURL
+        self.defaults = defaults
         load()
     }
 
     var isRecognitionEnabled: Bool {
-        let defaults = UserDefaults.standard
         guard defaults.object(forKey: Self.voiceRecognitionEnabledKey) != nil else { return true }
         return defaults.bool(forKey: Self.voiceRecognitionEnabledKey)
     }
 
-    func learn(name proposedName: String, embedding: [Float]) {
-        guard !couldNotLoad, isRecognitionEnabled, Self.isValid(embedding: embedding) else { return }
+    @discardableResult
+    func learn(name proposedName: String, embedding: [Float]) -> Bool {
         let name = proposedName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
+        guard !couldNotLoad, isRecognitionEnabled, Self.isValid(embedding: embedding),
+              !name.isEmpty, !Self.isPlaceholder(name) else { return false }
 
-        if let index = profileIndex(named: name) {
-            let profile = profiles[index]
-            profiles[index].centroids = Self.updatedCentroids(
-                profile.centroids,
-                sampleCount: profile.sampleCount,
-                adding: embedding
-            )
-            profiles[index].sampleCount += 1
-            profiles[index].updatedAt = Date()
+        var updated = profiles
+        if let index = profileIndex(named: name), profiles[index].enrolled == true {
+            let old = profiles[index]
+            updated[index].centroids = Self.updatedCentroids(old.centroids, sampleCount: old.sampleCount, adding: embedding)
+            updated[index].sampleCount += 1
+            updated[index].updatedAt = Date()
         } else {
-            profiles.append(VoiceProfile(
-                name: name,
-                centroids: [Self.normalized(embedding)],
-                sampleCount: 1,
-                updatedAt: Date()
-            ))
+            // Older profiles predate explicit enrollment. Never mix those samples into a new choice.
+            updated.removeAll { Self.namesMatch($0.name, name) }
+            updated.append(VoiceProfile(name: name, centroids: [Self.normalized(embedding)],
+                                        sampleCount: 1, updatedAt: Date(), enrolled: true))
         }
-        sortProfiles()
-        save()
+        return save(updated)
     }
 
-    func match(embedding: [Float]) -> (name: String, distance: Float)? {
-        guard isRecognitionEnabled, Self.isValid(embedding: embedding) else {
-            DiagLog.log("voice match distance %.4f decision no", Float.infinity)
-            return nil
-        }
+    nonisolated static func isPlaceholder(_ name: String) -> Bool {
+        name == "Uncertain speaker" || name == "Unanalyzed audio"
+            || (name.hasPrefix("Speaker ") && Int(name.dropFirst(8)) != nil)
+    }
 
-        let candidates = profiles.flatMap { profile in
-            profile.centroids.map { (name: profile.name, distance: Self.cosineDistance(embedding, $0)) }
+    func match(embedding: [Float]) -> (name: String, tier: VoiceMatchTier)? {
+        guard hasRememberedVoices, Self.isValid(embedding: embedding) else { return nil }
+        var candidates: [(name: String, distance: Float)] = []
+        for profile in profiles where profile.enrolled == true {
+            let distances = profile.centroids.compactMap { sample -> Float? in
+                guard sample.count == embedding.count, Self.isValid(embedding: sample) else { return nil }
+                return Self.cosineDistance(embedding, sample)
+            }
+            if let distance = distances.min() { candidates.append((profile.name, distance)) }
         }
-        guard let best = candidates.min(by: { $0.distance < $1.distance }) else {
-            DiagLog.log("voice match distance %.4f decision no", Float.infinity)
-            return nil
-        }
-
-        let decision: String
-        switch Self.matchTier(for: best.distance) {
-        case .apply: decision = "applied"
-        case .suggest: decision = "suggested"
-        case .none: decision = "no"
-        }
-        DiagLog.log("voice match distance %.4f decision %@", best.distance, decision)
-        return best
+        candidates.sort { $0.distance < $1.distance }
+        guard let best = candidates.first, Self.matchTier(for: best.distance) != .none else { return nil }
+        // A nearly tied second person makes even a close match unsafe to apply.
+        let ambiguous = candidates.count > 1 && candidates[1].distance - best.distance < 0.08
+        return (best.name, ambiguous ? .suggest : Self.matchTier(for: best.distance))
     }
 
     func delete(name: String) {
         guard !couldNotLoad else { return }
-        profiles.removeAll { Self.namesMatch($0.name, name) }
-        save()
+        _ = save(profiles.filter { !Self.namesMatch($0.name, name) })
     }
 
     func renameProfile(from oldName: String, to proposedName: String) {
@@ -111,17 +103,18 @@ final class VoiceProfileStore: ObservableObject {
         guard !newName.isEmpty,
               let sourceIndex = profileIndex(named: oldName) else { return }
 
+        var profiles = self.profiles
         if Self.namesMatch(oldName, newName) {
             guard profiles[sourceIndex].name != newName else { return }
             profiles[sourceIndex].name = newName
             profiles[sourceIndex].updatedAt = Date()
-            sortProfiles()
-            save()
+            _ = save(profiles)
             return
         }
 
         let source = profiles.remove(at: sourceIndex)
-        if let targetIndex = profileIndex(named: newName) {
+        if let targetIndex = profiles.firstIndex(where: { Self.namesMatch($0.name, newName) }) {
+            guard profiles[targetIndex].enrolled == source.enrolled else { return }
             var target = profiles[targetIndex]
             target.centroids = Array((target.centroids + source.centroids).suffix(Self.maximumCentroids))
             target.sampleCount += source.sampleCount
@@ -133,8 +126,7 @@ final class VoiceProfileStore: ObservableObject {
             renamed.updatedAt = Date()
             profiles.append(renamed)
         }
-        sortProfiles()
-        save()
+        _ = save(profiles)
     }
 
     func hasProfile(named name: String) -> Bool {
@@ -181,7 +173,7 @@ final class VoiceProfileStore: ObservableObject {
         return embedding.map { $0 / magnitude }
     }
 
-    private nonisolated static func isValid(embedding: [Float]) -> Bool {
+    nonisolated static func isValid(embedding: [Float]) -> Bool {
         !embedding.isEmpty && embedding.allSatisfy(\.isFinite)
             && embedding.contains(where: { $0 != 0 })
     }
@@ -195,9 +187,8 @@ final class VoiceProfileStore: ObservableObject {
         profiles.firstIndex { Self.namesMatch($0.name, name) }
     }
 
-    private nonisolated static func namesMatch(_ lhs: String, _ rhs: String) -> Bool {
-        lhs.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-            == rhs.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    nonisolated static func namesMatch(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.caseInsensitiveCompare(rhs) == .orderedSame
     }
 
     private func sortProfiles() {
@@ -219,12 +210,13 @@ final class VoiceProfileStore: ObservableObject {
         } catch {
             profiles = []
             couldNotLoad = true
+            lastError = "Could not read saved voices. The existing file has been kept."
             DiagLog.log("failed to load voice profiles: %@", error.localizedDescription)
         }
     }
 
-    private func save() {
-        guard !couldNotLoad else { return }
+    private func save(_ updated: [VoiceProfile]) -> Bool {
+        guard !couldNotLoad else { return false }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -233,9 +225,87 @@ final class VoiceProfileStore: ObservableObject {
                 at: fileURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            try encoder.encode(profiles).write(to: fileURL, options: .atomic)
+            let sorted = updated.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            try encoder.encode(sorted).write(to: fileURL, options: .atomic)
+            profiles = sorted
+            lastError = nil
+            return true
         } catch {
-            DiagLog.log("failed to save voice profiles: %@", error.localizedDescription)
+            lastError = error.localizedDescription
+            return false
         }
+    }
+}
+
+extension ScribeDocument {
+    // Calendar attendees appear in People before they have any turns.
+    func isUnassignedAttendee(_ person: DocumentSpeaker) -> Bool {
+        calendarEventID != nil && !person.isMicrophone
+            && person.savedPersonID == nil && !segments.contains { $0.speakerID == person.id }
+    }
+
+    /// A merge or a reassigned turn can mix two voices. Use only an intact cluster.
+    func voiceSample(for person: DocumentSpeaker) -> [Float]? {
+        guard !person.isMicrophone, canEditSpeakers, speakerAnalysisStatus != .failed,
+              speakerModelUsed == nil || speakerModelUsed == SpeakerDetectionModel.community1.rawValue,
+              let prints = speakerVoiceprints, !prints.isEmpty else { return nil }
+        let turns = segments.filter { $0.speakerID == person.id }
+        guard let source = turns.first?.source, source != .microphone,
+              !tracks.contains(where: { $0.source == source && $0.speakerName != nil }),
+              turns.allSatisfy({ $0.source == source }),
+              turns.reduce(0, { $0 + max(0, $1.end - $1.start) }) >= 3 else { return nil }
+        let label: String
+        if let assignments = detectedSpeakerAssignments, let detected = detectedSpeakers {
+            let ids = Set(turns.map(\.id))
+            guard let id = assignments.first(where: { ids.contains($0.segmentID) })?.speakerID,
+                  Set(assignments.lazy.filter { $0.speakerID == id }.map(\.segmentID)) == ids,
+                  let original = detected.first(where: { $0.id == id && !$0.isMicrophone }) else { return nil }
+            label = original.matchedVoiceLabel ?? original.name
+        } else {
+            guard speakerEditsApplied != true else { return nil }
+            label = person.matchedVoiceLabel ?? person.name
+        }
+        guard label.hasPrefix("Speaker "), Int(label.dropFirst(8)) != nil,
+              let sample = prints[label], VoiceProfileStore.isValid(embedding: sample) else { return nil }
+        return sample
+    }
+
+    @MainActor
+    func voiceMatches(using store: VoiceProfileStore) -> [UUID: (name: String, tier: VoiceMatchTier)] {
+        guard store.hasRememberedVoices, status == .ready, let people = speakers else { return [:] }
+        var matches: [UUID: (name: String, tier: VoiceMatchTier)] = [:]
+        for person in people where !person.isMicrophone && person.savedPersonID == nil && person.voiceMatchDismissed != true
+            && person.matchedVoiceLabel == nil && person.name.hasPrefix("Speaker ") {
+            guard Int(person.name.dropFirst(8)) != nil, let sample = voiceSample(for: person),
+                  let match = store.match(embedding: sample),
+                  !people.contains(where: { VoiceProfileStore.namesMatch($0.name, match.name) && !isUnassignedAttendee($0) })
+            else { continue }
+            matches[person.id] = match
+        }
+        let counts = Dictionary(grouping: matches.values, by: \.name)
+        for (id, match) in matches where speakerEditsApplied == true || counts[match.name]?.count != 1 {
+            matches[id]?.tier = .suggest
+        }
+        return matches
+    }
+
+    @MainActor
+    mutating func recognizeVoices(using store: VoiceProfileStore) {
+        let matches = voiceMatches(using: store)
+        guard var people = speakers, matches.values.contains(where: { $0.tier == .apply }) else { return }
+        for index in people.indices {
+            guard let match = matches[people[index].id], match.tier == .apply else { continue }
+            let original = people[index].name
+            people[index].matchedVoiceLabel = original
+            people[index].name = match.name
+            knownSpeakers?.removeAll { $0 == original }
+        }
+        let appliedNames = matches.values.filter { $0.tier == .apply }.map(\.name)
+        people.removeAll { person in
+            appliedNames.contains { VoiceProfileStore.namesMatch(person.name, $0) } && isUnassignedAttendee(person)
+        }
+        knownSpeakers?.removeAll { name in appliedNames.contains { VoiceProfileStore.namesMatch(name, $0) } }
+        speakers = people
+        normalizeSpeakerIdentities()
     }
 }

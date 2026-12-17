@@ -1,4 +1,65 @@
 import Foundation
+import Observation
+
+/// Keeps inline edits alive when a lazy row or its recording leaves the window.
+@MainActor @Observable
+final class DocumentDrafts {
+    struct Key: Hashable {
+        enum Field: Hashable {
+            case title, segment(UUID), note(UUID), newNote
+        }
+        let documentID: UUID
+        let field: Field
+    }
+
+    var text: [Key: String] = [:]
+    var noteTimes: [UUID: TimeInterval] = [:]
+    private(set) var failed: Set<Key> = []
+
+    @discardableResult
+    func save(_ key: Key, in library: LibraryStore, rules: [TextReplacement] = [],
+              suggest: ([(wrong: String, right: String)]) -> Void = { _ in }) -> Bool {
+        guard let draft = text[key] else { return true }
+        do {
+            switch key.field {
+            case .title:
+                try DocumentEditing.updateTitle(draft.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                documentID: key.documentID, library: library)
+            case .segment(let id):
+                if let corrections = try DocumentEditing.commitSegmentEdit(
+                    draft, segmentID: id, documentID: key.documentID, library: library, existingRules: rules
+                ) { suggest(corrections) }
+            case .newNote:
+                let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    let note = MeetingNote(time: noteTimes[key.documentID] ?? 0, text: trimmed)
+                    try DocumentEditing.appendNote(note, documentID: key.documentID, library: library)
+                }
+            case .note(let id):
+                try DocumentEditing.updateNoteText(draft, noteID: id, documentID: key.documentID, library: library)
+            }
+            discard(key)
+            return true
+        } catch {
+            failed.insert(key)
+            library.lastError = error.localizedDescription + " Your edit is still in Kleio. Retry saving before you quit."
+            return false
+        }
+    }
+
+    func discard(_ key: Key) {
+        if key.field == .newNote { noteTimes[key.documentID] = nil }
+        text[key] = nil
+        failed.remove(key)
+    }
+
+    func saveAll(in library: LibraryStore, documentID: UUID? = nil) -> Bool {
+        for key in text.keys where documentID == nil || key.documentID == documentID {
+            guard save(key, in: library) else { return false }
+        }
+        return true
+    }
+}
 
 /// Applies document edits to the latest saved value and publishes them only
 /// after the manifest write succeeds.
@@ -73,11 +134,13 @@ enum DocumentEditing {
 
     @discardableResult
     static func deleteNote(_ noteID: UUID, documentID: UUID, library: LibraryStore) throws -> Bool {
-        try persist(documentID: documentID, library: library) { document in
+        let deleted = try persist(documentID: documentID, library: library) { document in
             guard document.notes?.contains(where: { $0.id == noteID }) == true else { return false }
             document.notes?.removeAll { $0.id == noteID }
             return true
         }
+        if deleted { library.drafts.discard(.init(documentID: documentID, field: .note(noteID))) }
+        return deleted
     }
 
     /// Returns the number of changed segments after they have been saved.
@@ -115,7 +178,7 @@ enum DocumentEditing {
     ) throws -> Bool {
         var snapshot: SpeakerEditingSnapshot?
         let saved = try persist(documentID: documentID, library: library) { document in
-            guard document.speakerAnalysisStatus != .running else { throw Failure.speakerUnavailable }
+            guard document.canEditSpeakers else { throw Failure.speakerUnavailable }
             document.normalizeSpeakerIdentities()
             snapshot = SpeakerEditingSnapshot(document: document)
             return change(&document)
@@ -153,7 +216,7 @@ enum DocumentEditing {
         onUndoFailure: @escaping (String) -> Void
     ) throws -> Bool {
         guard let document = library.document(id: documentID) else { throw Failure.unavailable }
-        guard document.speakerAnalysisStatus != .running,
+        guard document.canEditSpeakers,
               document.speakers?.contains(where: { $0.id == speakerID && !$0.isMicrophone }) == true
         else { throw Failure.speakerUnavailable }
 
@@ -188,9 +251,11 @@ enum DocumentEditing {
     /// opening a document, where a save failure is background housekeeping
     /// rather than the result of a user action.
     @discardableResult
-    static func normalizeSpeakerIdentitiesOnOpen(documentID: UUID, library: LibraryStore) throws -> Bool {
+    static func normalizeSpeakerIdentitiesOnOpen(documentID: UUID, library: LibraryStore,
+                                                 voices: VoiceProfileStore? = nil) throws -> Bool {
         try persist(documentID: documentID, library: library) { document in
             document.normalizeSpeakerIdentities()
+            if let voices { document.recognizeVoices(using: voices) }
             return true
         }
     }
@@ -236,9 +301,7 @@ enum DocumentEditing {
         guard var document = library.document(id: documentID) else { throw Failure.unavailable }
         let before = document
         guard try change(&document), document != before else { return false }
-        guard library.update(document) else {
-            throw Failure.save(library.lastError ?? "The recording could not be saved.")
-        }
+        try library.save(document)
         return true
     }
 
@@ -249,17 +312,19 @@ enum DocumentEditing {
         actionName: String,
         onFailure: @escaping (String) -> Void
     ) {
+        guard let current = library.document(id: snapshot.documentID) else { return }
+        let expected = SpeakerEditingSnapshot(document: current)
         undoManager.registerUndo(withTarget: library) { [weak undoManager] store in
-            guard let undoManager else { return }
+            guard let undoManager, let latest = store.document(id: snapshot.documentID),
+                  SpeakerEditingSnapshot(document: latest) == expected else { return }
             do {
-                var redo: SpeakerEditingSnapshot?
                 let saved = try persist(documentID: snapshot.documentID, library: store) { document in
-                    redo = SpeakerEditingSnapshot(document: document)
+                    guard document.canEditSpeakers else { throw Failure.speakerUnavailable }
                     return document.restoreSpeakerEdits(snapshot)
                 }
-                if saved, let redo {
+                if saved {
                     registerSpeakerUndo(
-                        redo,
+                        expected,
                         library: store,
                         undoManager: undoManager,
                         actionName: actionName,
@@ -267,16 +332,29 @@ enum DocumentEditing {
                     )
                 }
             } catch {
-                let message = error.localizedDescription
-                DispatchQueue.main.async {
+                // Reverse only our failed action so a retry stays on its original stack.
+                let wasRedo = undoManager.isRedoing
+                let key = UndoManager.UserInfoKey(rawValue: "KleioSpeakerRetry")
+                let token = UUID()
+                undoManager.registerUndo(withTarget: store) { [weak undoManager] library in
+                    guard let undoManager, let current = library.document(id: snapshot.documentID),
+                          SpeakerEditingSnapshot(document: current) == expected else { return }
                     registerSpeakerUndo(
                         snapshot,
-                        library: store,
+                        library: library,
                         undoManager: undoManager,
                         actionName: actionName,
                         onFailure: onFailure
                     )
-                    onFailure(message)
+                }
+                undoManager.setActionUserInfoValue(token, forKey: key)
+                DispatchQueue.main.async {
+                    if wasRedo {
+                        if undoManager.undoActionUserInfoValue(forKey: key) as? UUID == token { undoManager.undo() }
+                    } else if undoManager.redoActionUserInfoValue(forKey: key) as? UUID == token {
+                        undoManager.redo()
+                    }
+                    onFailure(error.localizedDescription)
                 }
             }
         }

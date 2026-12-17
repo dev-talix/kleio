@@ -81,3 +81,22 @@ final class TranscriptReadingLayoutTests: XCTestCase {
         XCTAssertFalse(Theme.isDark(highContrastLight))
     }
 }
+
+extension TranscriptReadingLayoutTests {
+    func testTimelineSeparatesPeopleWithTheSameNameAndKeepsOverlappingTurns() {
+        let a = DocumentSpeaker(name: "Alex"), b = DocumentSpeaker(name: "Alex")
+        let doc = ScribeDocument(title: "Call", kind: .recording, status: .ready, segments: [
+            .init(start: 9, end: 20, text: "End", speakerID: a.id),
+            .init(start: 1, end: 4, text: "Reply", speakerID: b.id),
+            .init(start: -1, end: 2, text: "Start", speakerID: a.id),
+            .init(start: 1, end: 3, text: "Overlap", speakerID: a.id),
+            .init(start: 5, end: 4, text: "Invalid", speakerID: b.id),
+            .init(start: 18, end: 20, text: "Outside", speakerID: b.id)
+        ], speakers: [b, a, .init(name: "Invited")])
+        XCTAssertEqual(SpeakerLane.lanes(in: doc, duration: 10), [
+            SpeakerLane(person: a, intervals: [0..<3, 9..<10]),
+            SpeakerLane(person: b, intervals: [1..<4])
+        ])
+        XCTAssertTrue(SpeakerLane.lanes(in: doc, duration: 0).isEmpty)
+    }
+}

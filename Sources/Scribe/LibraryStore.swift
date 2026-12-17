@@ -6,6 +6,7 @@ import AVFoundation
 @MainActor
 final class LibraryStore: ObservableObject {
     @Published private(set) var documents: [ScribeDocument] = []
+    let drafts = DocumentDrafts()
     @Published var lastError: String?
     @Published private(set) var pendingRecordingSaveIDs: Set<UUID> = []
     private var pendingRecordingSaves: [UUID: PendingRecordingSave] = [:] {
@@ -41,8 +42,18 @@ final class LibraryStore: ObservableObject {
     private func load() {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let folders = (try? FileManager.default.contentsOfDirectory(at: storageURL, includingPropertiesForKeys: nil)) ?? []
+        let folders: [URL]
+        do {
+            folders = try FileManager.default.contentsOfDirectory(at: storageURL, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        } catch CocoaError.fileReadNoSuchFile {
+            return
+        } catch {
+            lastError = "Could not open the library at \(storageURL.path). \(error.localizedDescription)"
+            return
+        }
         documents = folders.compactMap { folder in
+            guard let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true, values.isSymbolicLink != true else { return nil }
             let json = folder.appendingPathComponent("document.json")
             guard FileManager.default.fileExists(atPath: json.path) else {
                 let children = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
@@ -51,8 +62,18 @@ final class LibraryStore: ObservableObject {
                 }
                 return nil
             }
-            do { return try decoder.decode(ScribeDocument.self, from: Data(contentsOf: json)) }
-            catch {
+            do {
+                let values = try json.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                let document = try decoder.decode(ScribeDocument.self, from: Data(contentsOf: json))
+                guard document.hasValidReferences(in: folder) else {
+                    lastError = "A recording has invalid file references or identifiers. Its files remain in \(folder.path)."
+                    return nil
+                }
+                return document
+            } catch {
                 lastError = "A recording could not be opened. Its files remain in \(folder.path). \(error.localizedDescription)"
                 return nil
             }
@@ -98,6 +119,17 @@ final class LibraryStore: ObservableObject {
     /// Publish only after the atomic save succeeds. Callers can retain a pending edit on failure.
     @discardableResult
     func update(_ doc: ScribeDocument) -> Bool {
+        do {
+            try save(doc)
+            lastError = nil
+            return true
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    func save(_ doc: ScribeDocument) throws {
         var document = doc
         if let previous = self.document(id: document.id),
            let summary = previous.summary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -118,11 +150,8 @@ final class LibraryStore: ObservableObject {
                 documents.append(document)
             }
             documents.sort { $0.createdAt > $1.createdAt }
-            lastError = nil
-            return true
         } catch {
-            lastError = "Could not save \(document.title). \(error.localizedDescription)"
-            return false
+            throw DocumentEditing.Failure.save("Could not save \(document.title). \(error.localizedDescription)")
         }
     }
 
@@ -136,9 +165,16 @@ final class LibraryStore: ObservableObject {
     @discardableResult
     func finalizeRecording(
         _ doc: ScribeDocument,
-        retryDisposition: PendingRecordingSave.Disposition
+        retryDisposition: PendingRecordingSave.Disposition,
+        deferringTranscription: Bool = false
     ) -> Bool {
-        if update(doc) {
+        var saved = doc
+        if deferringTranscription && retryDisposition == .enqueue {
+            saved.status = .recovered
+            saved.recoveredAt = Date()
+            saved.failureReason = "Kleio saved this recording when you quit. Start transcription when you're ready."
+        }
+        if update(saved) {
             pendingRecordingSaves[doc.id] = nil
             return true
         }
@@ -156,7 +192,7 @@ final class LibraryStore: ObservableObject {
         pendingRecordingSaves[id] != nil
     }
 
-    func retryPendingRecordingSave(_ id: UUID) -> PendingRecordingSave.Disposition? {
+    func retryPendingRecordingSave(_ id: UUID, deferringTranscription: Bool = false) -> PendingRecordingSave.Disposition? {
         guard let pending = pendingRecordingSaves[id] else { return nil }
         // Capture owns media facts and terminal status. Keep edits that can be
         // made while the manifest save is pending, including title and notes.
@@ -167,8 +203,9 @@ final class LibraryStore: ObservableObject {
         document.duration = pending.document.duration
         document.tracks = pending.document.tracks
         document.videoTracks = pending.document.videoTracks
-        guard finalizeRecording(document, retryDisposition: pending.disposition) else { return nil }
-        return pending.disposition
+        guard finalizeRecording(document, retryDisposition: pending.disposition,
+                                deferringTranscription: deferringTranscription) else { return nil }
+        return deferringTranscription && pending.disposition == .enqueue ? .keep : pending.disposition
     }
 
     func document(id: UUID) -> ScribeDocument? {
@@ -176,19 +213,24 @@ final class LibraryStore: ObservableObject {
     }
 
     @discardableResult
-    func delete(_ doc: ScribeDocument) -> Bool {
+    func delete(_ doc: ScribeDocument, moveToTrash: Bool = false) -> Bool {
+        guard drafts.saveAll(in: self, documentID: doc.id), let current = document(id: doc.id) else { return false }
         guard !hasPendingRecordingSave(doc.id) else {
             lastError = "Retry saving this stopped recording before deleting it."
             return false
         }
-        guard document(id: doc.id)?.status != .recording else {
+        guard current.status != .recording else {
             lastError = "Stop the recording before deleting it."
             return false
         }
         do {
             let folder = folder(for: doc.id)
             if FileManager.default.fileExists(atPath: folder.path) {
-                try FileManager.default.removeItem(at: folder)
+                if moveToTrash {
+                    try FileManager.default.trashItem(at: folder, resultingItemURL: nil)
+                } else {
+                    try FileManager.default.removeItem(at: folder)
+                }
             }
             documents.removeAll { $0.id == doc.id }
             lastError = nil

@@ -366,6 +366,34 @@ final class RecordingSessionLifecycleTests: XCTestCase {
             .appendingPathComponent("system.caf").path))
     }
 
+    func testQuitSavesActiveAndPendingRecordingsWithoutStartingTranscription() async throws {
+        for retry in [false, true] {
+            let fixture = try Fixture()
+            let driver = SyntheticCaptureDriver()
+            driver.audioDuration = 4
+            let session = fixture.session(driver: driver)
+            await session.start(mode: .meeting, library: fixture.library)
+            let id = try XCTUnwrap(session.activeDocumentID)
+            if retry {
+                let paths = try fixture.blockManifest(for: id)
+                session.stop(library: fixture.library, queue: fixture.queue)
+                await session.waitForFinalization()
+                XCTAssertTrue(session.hasPendingSave)
+                try FileManager.default.removeItem(at: paths.blocker)
+            }
+
+            await session.prepareToQuit(library: fixture.library, queue: fixture.queue)
+
+            XCTAssertTrue(fixture.enqueued.isEmpty)
+            XCTAssertFalse(session.isBusy)
+            XCTAssertEqual(fixture.library.document(id: id)?.status, .recovered)
+            let reopened = try XCTUnwrap(LibraryStore(baseURL: fixture.root).document(id: id))
+            XCTAssertEqual(reopened.duration, 4)
+            XCTAssertEqual(reopened.status, .recovered)
+            XCTAssertTrue(reopened.failureReason?.contains("quit") == true)
+        }
+    }
+
     func testFailedFinalSaveOwnsRetryIntentAndPreservesEdits() async throws {
         let fixture = try Fixture()
         let driver = SyntheticCaptureDriver()

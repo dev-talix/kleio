@@ -39,6 +39,25 @@ final class ImporterTests: XCTestCase {
         XCTAssertEqual(library.document(id: ids[0])?.status, .ready)
     }
 
+    func testUnsupportedFilesAreReportedAndDoNotSilentlyDropPodcastSpeakers() async throws {
+        let library = LibraryStore(baseURL: libraryRoot)
+        let queue = makeQueue(library: library)
+        let audio = sourceRoot.appendingPathComponent("host.wav")
+        try writeAudio(to: audio)
+        let unsupported = sourceRoot.appendingPathComponent("guest.txt")
+        let importer = Importer()
+        let podcast = await importer.importPodcast([audio, unsupported], library: library, queue: queue)
+        XCTAssertNil(podcast)
+        XCTAssertTrue(library.documents.isEmpty)
+        XCTAssertTrue(importer.errors.contains { $0.contains("guest.txt") })
+        importer.dismissErrors()
+
+        let batch = await importer.importFiles([audio, unsupported], library: library, queue: queue)
+        XCTAssertEqual(batch.count, 1)
+        XCTAssertTrue(importer.errors.contains { $0.contains("guest.txt") })
+        try await waitFor { !queue.isBusy }
+    }
+
     func testQuitWaitsForAcceptedImportAndBlocksNewImports() async throws {
         let library = LibraryStore(baseURL: libraryRoot)
         let queue = makeQueue(library: library)

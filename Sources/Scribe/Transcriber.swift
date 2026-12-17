@@ -12,7 +12,7 @@ actor Transcriber {
 
         var errorDescription: String? {
             switch self {
-            case .notLoaded: return "The transcription model is not loaded yet."
+            case .notLoaded: return "The transcription model isn't ready. Check the download in Settings → Models and try again."
             case .cancelled: return "Transcription was cancelled."
             }
         }
@@ -73,7 +73,10 @@ actor Transcriber {
             parakeet = engine
             whisperKit = nil
         } else {
-            let config = WhisperKitConfig(model: model, downloadBase: ModelManager.downloadBase)
+            // Without an explicit folder WhisperKit queries the remote catalog even on a cache hit.
+            let folder = ModelManager.cachedWhisperFolder(for: model)
+            let config = WhisperKitConfig(model: model, downloadBase: ModelManager.downloadBase,
+                                          modelFolder: folder?.path, load: true, download: folder == nil)
             let pipe = try await WhisperKit(config)
 
             // The actor is reentrant across that await: last requested load wins.

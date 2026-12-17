@@ -26,6 +26,18 @@ final class RecordingPlaybackTests: XCTestCase {
         XCTAssertNotNil(playback.lastError)
         playback.seek(to: 2.5)
         XCTAssertEqual(playback.currentTime, 2.5)
+        let player = playback.player
+        await playback.load(document: doc, folder: folder)
+        XCTAssertTrue(playback.player === player)
+
+        var other = doc
+        other.id = UUID()
+        await playback.load(document: other, folder: folder)
+        XCTAssertEqual(playback.documentID, other.id)
+        XCTAssertFalse(playback.isPlaying)
+        XCTAssertEqual(playback.currentTime, 0)
+        await playback.load(document: doc, folder: folder)
+        XCTAssertEqual(playback.currentTime, 2.5, accuracy: 0.001)
         playback.unload()
     }
 

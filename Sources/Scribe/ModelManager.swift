@@ -54,7 +54,7 @@ final class ModelManager: ObservableObject {
     nonisolated static let catalog: [TranscriptionModelInfo] = [
         parakeet("parakeet-tdt-0.6b-v3", "Parakeet v3", "Fastest, high accuracy · 25 European languages", 485),
         parakeet("parakeet-tdt-0.6b-v2", "Parakeet v2 (English)", "Fastest, best Parakeet accuracy for English", 465),
-        parakeet("parakeet-tdt-ctc-110m", "Parakeet 110M (English)", "Smallest and fastest · English only", 230),
+        parakeet("parakeet-tdt-ctc-110m", "Parakeet 110M (English)", "Smallest Parakeet model · English only", 230),
         parakeet("parakeet-tdt-0.6b-ja", "Parakeet (Japanese)", "Fast · Japanese only", 625),
         whisper("openai_whisper-tiny", "Tiny", "Fastest, lowest accuracy · multilingual", 80),
         whisper("openai_whisper-tiny.en", "Tiny (English)", "Fastest, lowest accuracy · English only", 80),
@@ -93,6 +93,7 @@ final class ModelManager: ObservableObject {
 
     @Published private(set) var downloadedVariants: Set<String> = []
     @Published private(set) var downloadProgress: [String: Double] = [:]
+    @Published private(set) var downloadErrors: [String: String] = [:]
     private var activeDownloadTokens: [String: UUID] = [:]
     @Published var selectedVariant: String {
         didSet { UserDefaults.standard.set(selectedVariant, forKey: "selectedModel") }
@@ -119,29 +120,70 @@ final class ModelManager: ObservableObject {
             ?? downloadedVariants.sorted().first
     }
 
-    nonisolated static let requiredWhisperComponents = [
-        "config.json",
-        "MelSpectrogram.mlmodelc",
-        "AudioEncoder.mlmodelc",
-        "TextDecoder.mlmodelc",
-    ]
+    private nonisolated static func hasData(_ file: URL) -> Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber else { return false }
+        return size.intValue > 0
+    }
 
-    nonisolated static func isWhisperModelComplete(at directory: URL, fileManager: FileManager = .default) -> Bool {
-        requiredWhisperComponents.allSatisfy { component in
-            fileManager.fileExists(atPath: directory.appendingPathComponent(component).path)
+    nonisolated static func isWhisperModelComplete(at directory: URL) -> Bool {
+        guard hasData(directory.appendingPathComponent("config.json")) else { return false }
+        return ["MelSpectrogram", "AudioEncoder", "TextDecoder"].allSatisfy { component in
+            let folder = directory.appendingPathComponent(component + ".mlmodelc")
+            return hasData(folder.appendingPathComponent("coremldata.bin"))
+                && hasData(folder.appendingPathComponent("model.mil"))
+                && hasData(folder.appendingPathComponent("weights/weight.bin"))
         }
     }
 
-    func refresh() {
-        let fm = FileManager.default
-        let contents = (try? fm.contentsOfDirectory(atPath: Self.modelsFolder.path)) ?? []
-        downloadedVariants = Set(contents.filter { name in
-            Self.isWhisperModelComplete(at: Self.modelsFolder.appendingPathComponent(name), fileManager: fm)
+    nonisolated static func cachedWhisperFolder(for variant: String, in root: URL = modelsFolder) -> URL? {
+        guard variant.isSafeFileName else { return nil }
+        let folder = root.appendingPathComponent(variant, isDirectory: true)
+        return isWhisperModelComplete(at: folder) ? folder : nil
+    }
+
+    nonisolated static func hasTokenizer(for variant: String, folder: URL, base: URL = downloadBase) -> Bool {
+        guard let tokenizer = tokenizerVariant(for: variant) else { return true }
+        let hub = base.appendingPathComponent("models/openai/whisper-\(tokenizer.description)")
+        return [hub, base, folder].contains { location in
+            hasData(location.appendingPathComponent("tokenizer.json"))
+                && (hasData(location.appendingPathComponent("tokenizer_config.json"))
+                    || hasData(location.appendingPathComponent("config.json")))
+        }
+    }
+
+    func refresh(loadedVariant: String? = nil) {
+        if let loadedVariant { downloadErrors[loadedVariant] = nil }
+        let contents = (try? FileManager.default.contentsOfDirectory(atPath: Self.modelsFolder.path)) ?? []
+        let installed = Set(contents.filter { name in
+            guard let folder = Self.cachedWhisperFolder(for: name) else { return false }
+            return Self.hasTokenizer(for: name, folder: folder)
         }).union(Self.catalog.filter { $0.engine == .parakeet && ParakeetTranscriber.isDownloaded($0.variant) }.map(\.variant))
+        downloadedVariants = installed.subtracting(activeDownloadTokens.keys).subtracting(downloadErrors.keys)
     }
 
     func isDownloaded(_ variant: String) -> Bool {
         downloadedVariants.contains(variant)
+    }
+
+    /// An import during setup should use the user's first download, even if it is still running.
+    func modelForTranscription() async throws -> String {
+        guard !isDownloaded(selectedVariant), !downloadProgress.isEmpty else { return selectedVariant }
+        for await progress in $downloadProgress.values {
+            try Task.checkCancellation()
+            if isDownloaded(selectedVariant) { return selectedVariant }
+            if progress.isEmpty { break }
+        }
+        try Task.checkCancellation()
+        throw Transcriber.TranscriberError.notLoaded
+    }
+
+    nonisolated static func tokenizerVariant(for variant: String) -> ModelVariant? {
+        guard info(for: variant)?.engine == .whisper else { return nil }
+        if variant.contains("large-v3") { return .largev3 }
+        let name = variant.dropFirst("openai_whisper-".count).prefix { $0 != "_" }
+        return ModelVariant.allCases.first { $0.description == name }
     }
 
     func download(_ variant: String) async {
@@ -149,14 +191,20 @@ final class ModelManager: ObservableObject {
             if ParakeetTranscriber.isParakeet(variant) {
                 try await ParakeetTranscriber.download(variant, progress: reportProgress)
             } else {
-                _ = try await WhisperKit.download(
-                    variant: variant,
-                    downloadBase: Self.downloadBase,
-                    from: "argmaxinc/whisperkit-coreml",
-                    progressCallback: { progress in
-                        reportProgress(progress.fractionCompleted)
-                    }
-                )
+                let folder: URL
+                if let cached = Self.cachedWhisperFolder(for: variant) {
+                    folder = cached
+                } else {
+                    folder = try await WhisperKit.download(
+                        variant: variant, downloadBase: Self.downloadBase, from: "argmaxinc/whisperkit-coreml",
+                        progressCallback: { reportProgress($0.fractionCompleted) }
+                    )
+                }
+                // WhisperKit normally fetches the tokenizer on first transcription, which may be offline.
+                if let tokenizer = Self.tokenizerVariant(for: variant) {
+                    _ = try await ModelUtilities.loadTokenizer(for: tokenizer, tokenizerFolder: Self.downloadBase,
+                                                              additionalSearchPaths: [folder])
+                }
             }
         }
     }
@@ -168,14 +216,8 @@ final class ModelManager: ObservableObject {
         guard activeDownloadTokens[variant] == nil else { return }
         let token = UUID()
         activeDownloadTokens[variant] = token
+        downloadErrors[variant] = nil
         downloadProgress[variant] = 0
-        defer {
-            if activeDownloadTokens[variant] == token {
-                activeDownloadTokens[variant] = nil
-                downloadProgress[variant] = nil
-            }
-            refresh()
-        }
         do {
             try await operation { [weak self] fraction in
                 Task { @MainActor in
@@ -183,13 +225,24 @@ final class ModelManager: ObservableObject {
                 }
             }
         } catch {
+            downloadErrors[variant] = error.localizedDescription
             DiagLog.log("model download failed for %@: %@", variant, error.localizedDescription)
+        }
+        activeDownloadTokens[variant] = nil
+        refresh()
+        defer { downloadProgress[variant] = nil }
+        guard downloadErrors[variant] == nil else { return }
+        if !isDownloaded(variant) {
+            downloadErrors[variant] = "Some model files are missing. Try downloading again."
+        } else if !isDownloaded(selectedVariant) {
+            selectedVariant = variant
         }
     }
 
     private func updateDownloadProgress(_ fraction: Double, for variant: String, token: UUID) {
         guard activeDownloadTokens[variant] == token else { return }
-        downloadProgress[variant] = fraction
+        guard fraction.isFinite else { return }
+        downloadProgress[variant] = min(1, max(0, fraction))
     }
 
     func delete(_ variant: String) {
@@ -215,6 +268,8 @@ final class ModelManager: ObservableObject {
         seed(from: flo.appendingPathComponent("argmaxinc/whisperkit-coreml", isDirectory: true), to: modelsFolder) {
             $0.hasPrefix("openai_") || $0.hasPrefix("distil-")
         }
+        seed(from: flo.appendingPathComponent("openai", isDirectory: true),
+             to: downloadBase.appendingPathComponent("models/openai", isDirectory: true)) { $0.hasPrefix("whisper-") }
         seed(from: flo.appendingPathComponent("FluidAudio", isDirectory: true),
              to: ParakeetTranscriber.modelsFolder) { $0.hasPrefix("parakeet") }
     }

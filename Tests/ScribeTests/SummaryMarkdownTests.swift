@@ -71,3 +71,22 @@ final class SummaryMarkdownTests: XCTestCase {
         )
     }
 }
+
+extension SummaryMarkdownTests {
+    func testVerifiedCitationsResolveToTheActualTurnInsteadOfRoundedTime() {
+        let times = ["1:02": 62.4]
+        let citation = SummaryMarkdown.citation("[1:02] Review Friday", times: times)
+        XCTAssertEqual(citation?.time, 62.4)
+        XCTAssertEqual(citation?.body, "Review Friday")
+        XCTAssertNil(SummaryMarkdown.citation("[1:03] Not in this recording", times: times))
+        XCTAssertNil(SummaryMarkdown.citation("Meet at 1:02", times: times))
+    }
+
+    func testTogglingTaskChangesOnlyTheSelectedBoxAndPreservesMarkdown() {
+        let summary = "## Next steps\n- [ ] Review\n  * [X] Review\n\nKeep [x] here."
+        let changed = "## Next steps\n- [ ] Review\n  * [ ] Review\n\nKeep [x] here."
+        XCTAssertEqual(SummaryMarkdown.togglingTask(in: summary, block: 2), changed)
+        XCTAssertEqual(SummaryMarkdown.togglingTask(in: changed, block: 1), changed.replacingOccurrences(of: "- [ ]", with: "- [x]"))
+        XCTAssertNil(SummaryMarkdown.togglingTask(in: summary, block: 3))
+    }
+}

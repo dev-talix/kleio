@@ -1,166 +1,118 @@
 import SwiftUI
 
-/// Notes pinned to moments in a document's audio.
 struct NotesTab: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var playback: PlaybackController
     let document: ScribeDocument
+    @Binding var focusComposer: Bool
+    let seek: (TimeInterval) -> Void
+    let delete: (UUID) -> Void
 
-    @State private var newNoteText = ""
-    @State private var editError: String?
+    @FocusState private var focused: Bool
 
     private var currentTime: TimeInterval {
         playback.documentID == document.id ? playback.currentTime : 0
     }
 
-    private var notes: [MeetingNote] {
-        (document.notes ?? []).sorted { $0.time < $1.time }
-    }
+    private var key: DocumentDrafts.Key { .init(documentID: document.id, field: .newNote) }
 
     var body: some View {
+        let drafts = library.drafts
+        let notes = (document.notes ?? []).sorted { $0.time < $1.time }
+        let time = drafts.noteTimes[document.id] ?? currentTime
         VStack(spacing: 0) {
-            TextField("Add a note at \(currentTime.clockString)…", text: $newNoteText, axis: .vertical)
-                .textFieldStyle(.roundedBorder)
+            VStack(spacing: 12) {
+                TextField("Write a note here…", text: Binding(
+                    get: { drafts.text[key] ?? "" },
+                    set: { text in
+                        if text.isEmpty {
+                            if drafts.text[key] != nil { drafts.discard(key) }
+                        } else {
+                            if drafts.noteTimes[document.id] == nil { drafts.noteTimes[document.id] = currentTime }
+                            drafts.text[key] = text
+                        }
+                    }
+                ), axis: .vertical)
+                .lineLimit(2...5)
+                .textFieldStyle(.plain)
+                .focused($focused)
                 .onSubmit(addNote)
-                .padding(20)
+                .task(id: focusComposer) {
+                    guard focusComposer else { return }
+                    // The editor must be attached to the window before it can take keyboard focus.
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    focused = true
+                    focusComposer = false
+                }
+                HStack {
+                    Label(time.clockString, systemImage: "pin")
+                        .font(Theme.metaValue)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if drafts.noteTimes[document.id] != nil {
+                        Button("Cancel") { drafts.discard(key) }.buttonStyle(.borderless)
+                    }
+                    Button(drafts.failed.contains(key) ? "Retry Save" : "Add note", action: addNote)
+                        .buttonStyle(.borderedProminent)
+                        .disabled((drafts.text[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(12)
+            .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(
+                focused ? Color.accentColor : Color.secondary.opacity(0.25)))
+            .padding(16)
+            .onDisappear {
+                if drafts.text[key] == nil { drafts.noteTimes[document.id] = nil }
+            }
 
             if notes.isEmpty {
-                ContentUnavailableView {
-                    Label("No notes", systemImage: "pencil.line")
-                } description: {
-                    Text("Notes you take during recording, or add here, appear pinned to their moment.")
+                VStack(spacing: 8) {
+                    Text("No notes yet").font(.headline)
+                    Text("Add a note to mark a moment in the recording.")
+                        .foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
+                .padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
+                    LazyVStack(spacing: 0) {
                         ForEach(notes) { note in
-                            NoteTabRow(
-                                note: note,
-                                onSeek: { playback.seek(to: note.time) },
-                                onEdit: { updateNote(note.id, text: $0) },
-                                onDelete: { deleteNote(note.id) }
-                            )
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Button { seek(note.time) } label: {
+                                        Label(note.time.clockString, systemImage: "play.fill")
+                                            .font(.caption.monospacedDigit().weight(.semibold))
+                                    }
+                                    .buttonStyle(.link)
+                                    .help("Jump to this note in the transcript")
+                                    Spacer()
+                                    Button(role: .destructive) { delete(note.id) } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel("Delete note at \(note.time.clockString)")
+                                }
+                                DocumentTextField(key: .init(documentID: document.id, field: .note(note.id)),
+                                                  saved: note.text, placeholder: "Note")
+                                    .font(.system(size: 14))
+                                    .lineSpacing(3)
+                            }
+                            .padding(.vertical, 14)
+                            Divider()
                         }
                     }
                     .padding(.horizontal, 20)
-                    .padding(.bottom, 20)
+                    .padding(.bottom, 16)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .alert("Note not saved", isPresented: Binding(
-            get: { editError != nil },
-            set: { if !$0 { editError = nil } }
-        )) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(editError ?? "")
-        }
     }
 
     private func addNote() {
-        let text = newNoteText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        do {
-            try DocumentEditing.appendNote(
-                MeetingNote(time: currentTime, text: text),
-                documentID: document.id,
-                library: library
-            )
-            newNoteText = ""
-        } catch {
-            editError = error.localizedDescription
-        }
-    }
-
-    private func updateNote(_ noteID: UUID, text: String) -> Bool {
-        do {
-            _ = try DocumentEditing.updateNoteText(
-                text, noteID: noteID, documentID: document.id, library: library
-            )
-            return true
-        } catch {
-            editError = error.localizedDescription
-            return false
-        }
-    }
-
-    private func deleteNote(_ noteID: UUID) {
-        do {
-            _ = try DocumentEditing.deleteNote(noteID, documentID: document.id, library: library)
-        } catch {
-            editError = error.localizedDescription
-        }
-    }
-}
-
-private struct NoteTabRow: View {
-    let note: MeetingNote
-    let onSeek: () -> Void
-    let onEdit: (String) -> Bool
-    let onDelete: () -> Void
-
-    @State private var text = ""
-    @State private var isEditing = false
-    @State private var isHovered = false
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Button(action: onSeek) {
-                Text(note.time.clockString)
-                    .font(Theme.metaValue)
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(Color.accentColor)
-            .help("Jump playback here")
-            .frame(width: 56, alignment: .trailing)
-
-            if isEditing {
-                TextField("Note", text: $text, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .focused($focused)
-                    .onSubmit(commitEdit)
-                    .onChange(of: focused) { _, isFocused in
-                        if !isFocused { commitEdit() }
-                    }
-            } else {
-                Text(verbatim: note.text)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            HStack(spacing: 6) {
-                Button("Edit") {
-                    isEditing = true
-                    DispatchQueue.main.async { focused = true }
-                }
-                .buttonStyle(.borderless)
-
-                Button("Delete", role: .destructive, action: onDelete)
-                    .buttonStyle(.borderless)
-            }
-            .opacity(isHovered || isEditing ? 1 : 0)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.cardBackground))
-        .onHover { isHovered = $0 }
-        .contextMenu {
-            Button("Edit") {
-                isEditing = true
-                DispatchQueue.main.async { focused = true }
-            }
-            Button("Delete", role: .destructive, action: onDelete)
-        }
-        .onAppear { text = note.text }
-        .onChange(of: note.text) { _, newValue in
-            if !focused { text = newValue }
-        }
-    }
-
-    private func commitEdit() {
-        if onEdit(text) { isEditing = false }
+        if library.drafts.save(key, in: library) { focused = true }
     }
 }

@@ -16,13 +16,13 @@ Grant Microphone and System Audio Recording access when recording. Video uses th
 
 ### Audio devices and microphone identity
 
-Choose your microphone and headset or speakers in Settings → Audio Devices or the device bar on Home. App audio is captured through the output your call plays on. Kleio doesn't change your Mac's sound settings.
+Choose your microphone and headset or speakers in Settings → Audio Devices or Home → Recording options. App audio is captured through the output your call plays on. Kleio doesn't change your Mac's sound settings.
 
-Set your display name in Settings → Speakers. Your microphone is always identified as you. Choose **One other person** to assign all remote speech to one person without running a speaker model.
+Set your display name in Settings → Speakers. Your microphone is always identified as you. Choose **One other person** to keep all remote speech under one name. With Community-1 installed, Kleio can still check for voices you chose to remember.
 
 ### Follow meeting mute
 
-Enable this native test mode through the device bar on Home → Follow meeting mute. Candidate native readers gate microphone saving using meeting controls, with Accessibility access. Unreadable state pauses microphone saving while remote audio continues.
+Enable this native test mode in Home → Recording options → Follow meeting mute. Kleio reads meeting controls through Accessibility. When it can't read the mute state, it pauses microphone recording and keeps recording remote audio.
 
 This mode stays off by default, requires an app shortcut, and is not yet verified in live calls. Background browser tabs may be unreadable. See the [acceptance matrix](meeting-recorder-validation.md#native-mute-sync-test-mode).
 
@@ -34,9 +34,25 @@ Completed transcription, speaker analysis, and summary results remain in memory 
 
 ## Review speakers and transcripts
 
+Home groups your full library by date. Filter meetings, voice memos or imports, or search the sidebar for a title, speaker, note or transcript phrase. Open a recording to read the transcript. Press ⌘F to search or ⇧⌘F to replace text. Choose **Summary** or **Notes** in the side panel. Close the panel for a wider transcript. In a narrow window, the panel slides over the right side.
+
+For calls with multiple speakers, each row above the transcript shows the recording waveform during that person's turns. Click a name to jump to their first turn, or drag across the timeline to seek. Playback includes everyone. The waveform button beside **People** hides or shows the timeline. Scroll away while listening to read at your own pace, then choose **Follow** to return to playback.
+
+Click the pencil beside a line to pin a note to that turn. **Add note** in the player or ⇧⌘N pins it to the current playback time. Your draft stays with that recording while you switch panels or browse the library. Choose **Add note** to save it or **Cancel** to discard it. Kleio saves unfinished notes when you quit.
+
+Choose **Recordings** to return to the library while listening. Use **Return to call** to reopen the transcript. Opening a different recording stops playback and keeps your place for this session.
+
 Download speaker models in Settings → Speakers. Community-1 is the default and supports automatic counting or a supplied participant count. Sortformer v2.1 is an experimental alternative for a declared two to four remote participants. That count checks eligibility; it does not force an exact number of groups.
 
-Click a remote name to rename it or choose a saved person. Use the ellipsis or context menu to merge labels, or combine all remote labels with **Only one other person**. Undo restores assignments without replacing transcript edits. Corrections never train or rename global voice profiles. Saved people are local names, separate from the legacy voice-profile store. Original media and raw transcription remain available.
+Click a remote speaker's name to rename them or choose a saved person. Use the ellipsis or context menu to merge labels, or combine all remote labels with **Only one other person**. Undo restores assignments without replacing transcript edits.
+
+### Remember a voice
+
+1. Choose **Community-1** in Settings → Speakers. For older recordings, imports or one-to-one calls without voice samples, open **People → Analyze speakers**. This requires the original audio. Kleio needs at least three seconds of speech assigned to a single distinct remote voice.
+2. Click the speaker’s name, enter a name or choose a saved person, check **Remember this voice on this Mac**, then click **Save name**. Saving a name alone or correcting a label leaves voice profiles unchanged.
+3. Kleio applies strong matches after analysis and when you open older transcripts with usable voice samples. A waveform with a checkmark appears beside an automatic name. Click the name to correct it, or choose **Remove voice match** and save. In **People**, accept a suggestion with **Use** or dismiss it for that recording.
+
+Settings → Speakers lets you pause matching or forget a profile. Existing transcript labels and saved names stay in place. Matching runs locally. Library backups include voice profiles and recordings, including their detection data.
 
 Speaker analysis can fail while the transcript remains available. Retry analysis without retranscribing or replacing your corrections. Uncertain audio is labelled for review.
 
@@ -44,9 +60,17 @@ Edit timestamped transcripts, search and replace words, seek through the wavefor
 
 The native interface has light and dark appearances, saved app shortcuts, recent recordings, a people inspector, and recording controls that remain accessible while browsing.
 
+Kleio saves changes to titles, transcript lines and existing notes when you leave the field or quit. If saving fails, the edit stays in memory and Kleio stays open. Choose **Retry Save** beside the edit or **Revert** to restore the saved text.
+
+If you quit during a recording, Kleio saves the audio and video first. Reopen the recording and click **Transcribe recording** to start processing.
+
+Right-click a recording on Home or in the sidebar to re-transcribe it or move it to the Trash. Kleio asks before replacing a transcript or moving the recording folder. The folder includes the media, transcript, notes and summary. Original files you imported stay where they were. Finish processing and retry any pending saves before moving a recording.
+
 ## Transcription models
 
-Download, select, or delete models in Settings → Models. The selected model is used for meetings, imports, and watch folders.
+On a new Mac, click **Choose model** on Home to open Settings → Models. Kleio selects the first model you download. To switch later, click **Use** next to a downloaded model. If a download fails, check the message under the model and click **Retry**.
+
+The selected model applies to meetings, imports and watch folders. Whisper needs both the model and its tokenizer to work offline. Before going offline, transcribe a short clip to check your setup.
 
 | Engine | Models and capabilities |
 | --- | --- |
@@ -59,7 +83,7 @@ Kleio copies models already downloaded by Flo on launch, so those models do not 
 
 ## Import and export
 
-Drag and drop media or use file import. Kleio supports batch transcription and podcast participant tracks. Copying and media inspection run in the background, with progress and file errors in the main window.
+Drop media on Home or choose **Import → Audio or Video Files**. In a batch, Kleio imports supported files and reports any it skips. **Podcast Speaker Tracks** creates a single recording with one file per speaker. If a track is unsupported, choose a supported file for that speaker and import the full set again.
 
 Export TXT, Markdown, HTML, SRT, VTT, CSV, JSON, or copy to the clipboard. Watch folders can transcribe and export automatically. Automatic exports preserve existing files by choosing another filename. Retry a failed export without transcribing again.
 
@@ -76,6 +100,8 @@ Call prompts appear in the bottom-left corner with **Audio** and **Audio + scree
 Closing the window keeps recording, transcription, and call watching running. Kleio appears in the Dock while a window is open. Reopen it from the menu bar scroll icon.
 
 ## Summaries
+
+Click a timestamp in a summary to jump to the source. Kleio links key points when a summary bullet starts with a timestamp that matches a transcript line or note. Check off action items in the summary to save their status. Regenerating replaces the summary, including its checkboxes.
 
 Summaries are optional. Choose Apple Intelligence or Ollama locally, or configure a cloud provider in Settings → AI Summaries. Apple Intelligence requires macOS 26 or later and must be available on your Mac. Transcription always stays local.
 
