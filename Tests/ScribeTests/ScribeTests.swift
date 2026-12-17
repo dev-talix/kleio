@@ -4,6 +4,23 @@ import XCTest
 @testable import Scribe
 
 final class ScribeTests: XCTestCase {
+    func testLibraryFiltersAndSearchIncludeOlderNamesAndNotes() {
+        var doc = ScribeDocument(title: "Check-in", kind: .recording, status: .ready,
+                                 tracks: [AudioTrack(source: .microphone, fileName: "memo.wav")],
+                                 segments: [TranscriptSegment(start: 0, end: 4, text: "Budget", source: .microphone, speaker: "Ada")])
+        doc.notes = [MeetingNote(time: 1, text: "Review on Friday")]
+        doc.speakers = [DocumentSpeaker(name: "José")]
+        for term in ["check", "jose", "FRIDAY", "ada", "budget", ""] {
+            XCTAssertTrue(doc.matchesLibrarySearch(term), term)
+        }
+        XCTAssertFalse(doc.matchesLibrarySearch("other recording"))
+        XCTAssertEqual(RecordingFilter.allCases.filter { $0.includes(doc) }, [.all, .memos])
+        doc.tracks.append(AudioTrack(source: .system, fileName: "call.wav"))
+        XCTAssertEqual(RecordingFilter.allCases.filter { $0.includes(doc) }, [.all, .meetings])
+        doc.kind = .imported
+        XCTAssertEqual(RecordingFilter.allCases.filter { $0.includes(doc) }, [.all, .imports])
+    }
+
     func testExistingDocumentWithoutNewAutomationFieldsStillDecodes() throws {
         let id = UUID()
         let segmentID = UUID()
@@ -155,6 +172,34 @@ final class ScribeTests: XCTestCase {
         XCTAssertEqual(preserved.map(\.end), [1.5])
     }
 
+    func testWhisperDownloadsPrepareTheCorrespondingTokenizer() {
+        for model in ModelManager.catalog where model.engine == .whisper {
+            XCTAssertNotNil(ModelManager.tokenizerVariant(for: model.variant), model.variant)
+        }
+        XCTAssertEqual(ModelManager.tokenizerVariant(for: "openai_whisper-small.en_217MB"), .smallEn)
+        XCTAssertEqual(ModelManager.tokenizerVariant(for: "openai_whisper-small_216MB"), .small)
+        XCTAssertEqual(ModelManager.tokenizerVariant(for: "distil-whisper_distil-large-v3_594MB"), .largev3)
+        XCTAssertNil(ModelManager.tokenizerVariant(for: "parakeet-tdt-0.6b-v3"))
+    }
+
+    func testWhisperRequiresTheMatchingTokenizerOrOneBundledWithTheModel() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let model = base.appendingPathComponent("model")
+        let hub = base.appendingPathComponent("models/openai/whisper-small.en")
+        let variant = "openai_whisper-small.en_217MB"
+        try FileManager.default.createDirectory(at: hub, withIntermediateDirectories: true)
+        try Data([1]).write(to: hub.appendingPathComponent("tokenizer.json"))
+        XCTAssertFalse(ModelManager.hasTokenizer(for: variant, folder: model, base: base))
+        try Data([1]).write(to: hub.appendingPathComponent("tokenizer_config.json"))
+        XCTAssertTrue(ModelManager.hasTokenizer(for: variant, folder: model, base: base))
+        XCTAssertFalse(ModelManager.hasTokenizer(for: "openai_whisper-small", folder: model, base: base))
+        try FileManager.default.createDirectory(at: model, withIntermediateDirectories: true)
+        try Data([1]).write(to: model.appendingPathComponent("tokenizer.json"))
+        try Data([1]).write(to: model.appendingPathComponent("config.json"))
+        XCTAssertTrue(ModelManager.hasTokenizer(for: "openai_whisper-small", folder: model, base: base))
+    }
+
     func testModelManagerRejectsPartialWhisperDownloadsUntilAllComponentsExist() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -165,14 +210,54 @@ final class ScribeTests: XCTestCase {
         try Data("{}".utf8).write(to: root.appendingPathComponent("config.json"))
         XCTAssertFalse(ModelManager.isWhisperModelComplete(at: root))
 
-        try FileManager.default.createDirectory(at: root.appendingPathComponent("MelSpectrogram.mlmodelc"), withIntermediateDirectories: true)
+        let components = ["MelSpectrogram.mlmodelc", "AudioEncoder.mlmodelc", "TextDecoder.mlmodelc"]
+        for component in components {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(component), withIntermediateDirectories: true)
+        }
         XCTAssertFalse(ModelManager.isWhisperModelComplete(at: root))
-
-        try FileManager.default.createDirectory(at: root.appendingPathComponent("AudioEncoder.mlmodelc"), withIntermediateDirectories: true)
+        for component in components {
+            let directory = root.appendingPathComponent(component)
+            try Data([1]).write(to: directory.appendingPathComponent("coremldata.bin"))
+        }
         XCTAssertFalse(ModelManager.isWhisperModelComplete(at: root))
-
-        try FileManager.default.createDirectory(at: root.appendingPathComponent("TextDecoder.mlmodelc"), withIntermediateDirectories: true)
+        for component in components {
+            let directory = root.appendingPathComponent(component)
+            try Data([1]).write(to: directory.appendingPathComponent("model.mil"))
+            try FileManager.default.createDirectory(at: directory.appendingPathComponent("weights"), withIntermediateDirectories: true)
+            try Data([1]).write(to: directory.appendingPathComponent("weights/weight.bin"))
+        }
         XCTAssertTrue(ModelManager.isWhisperModelComplete(at: root))
+        let parent = root.deletingLastPathComponent()
+        XCTAssertEqual(ModelManager.cachedWhisperFolder(for: root.lastPathComponent, in: parent), root)
+        XCTAssertNil(ModelManager.cachedWhisperFolder(for: "../" + root.lastPathComponent, in: root))
+    }
+
+    @MainActor
+    func testFailedDownloadShowsItsErrorUntilRetryAndRejectsMissingFiles() async {
+        let manager = ModelManager()
+        let variant = UUID().uuidString
+        let error = URLError(.notConnectedToInternet)
+        await manager.runDownload(variant) { _ in throw error }
+        XCTAssertEqual(manager.downloadErrors[variant], error.localizedDescription)
+        XCTAssertNil(manager.downloadProgress[variant])
+        await manager.runDownload(variant) { _ in
+            XCTAssertNil(manager.downloadErrors[variant])
+            XCTAssertEqual(manager.downloadProgress[variant], 0)
+        }
+        XCTAssertTrue(manager.downloadErrors[variant]?.contains("missing") == true)
+        XCTAssertFalse(manager.isDownloaded(variant))
+    }
+
+    func testRecentRecordingPreviewExplainsWhatHappenedWithoutATranscript() {
+        var doc = ScribeDocument(title: "Memo", kind: .recording, status: .ready)
+        XCTAssertEqual(doc.recordingPreview, "No speech detected")
+        doc.status = .failed
+        XCTAssertTrue(doc.recordingPreview.contains("try again"))
+        doc.status = .recovered
+        XCTAssertTrue(doc.recordingPreview.contains("saved audio"))
+        doc.status = .ready
+        doc.segments = [TranscriptSegment(start: 0, end: 4, text: "Hello")]
+        XCTAssertEqual(doc.recordingPreview, "Hello")
     }
 
     @MainActor

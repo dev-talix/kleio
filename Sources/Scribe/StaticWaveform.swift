@@ -102,7 +102,7 @@ struct StaticWaveformView: View {
         cachedBarsPath = Self.makeBarsPath(samples: samples, size: size)
     }
 
-    private static func makeBarsPath(samples: [Float], size: CGSize) -> Path {
+    static func makeBarsPath(samples: [Float], size: CGSize) -> Path {
         guard !samples.isEmpty, size.width > 0, size.height > 0 else { return Path() }
         let pitch: CGFloat = 3.5
         let barCount = max(1, Int(size.width / pitch))

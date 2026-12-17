@@ -99,7 +99,15 @@ final class ParakeetTranscriber: Sendable {
         guard let version = models[model] else { throw ParakeetError.unknownModel(model) }
         try FileManager.default.createDirectory(at: modelsFolder, withIntermediateDirectories: true)
         let folder = try await AsrModels.download(to: directory(for: version), version: version)
-        let loaded = try await AsrModels.load(from: folder, version: version)
+        let loaded: AsrModels
+        if version == .tdtCtc110m {
+            // The fused 110M encoder can return only blanks on the Neural Engine.
+            let config = MLModelConfiguration()
+            config.computeUnits = .cpuOnly
+            loaded = try AsrModels.loadLocal(from: folder, version: version, configuration: config)
+        } else {
+            loaded = try await AsrModels.load(from: folder, version: version)
+        }
         let asr = AsrManager()
         try await asr.loadModels(loaded)
         return ParakeetTranscriber(asr: asr, version: version, decoderLayers: await asr.decoderLayerCount)

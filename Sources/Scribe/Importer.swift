@@ -40,7 +40,7 @@ final class Importer: ObservableObject {
 
     func dismissErrors() { errors = [] }
 
-    private func recordError(_ message: String) {
+    func recordError(_ message: String) {
         if !errors.contains(message) { errors.append(message) }
     }
 
@@ -72,8 +72,18 @@ final class Importer: ObservableObject {
     static var makeID: () -> UUID = { UUID() }
 
     static func isSupported(_ url: URL) -> Bool {
-        guard let type = UTType(filenameExtension: url.pathExtension.lowercased()) else { return false }
+        guard url.isFileURL, let type = UTType(filenameExtension: url.pathExtension.lowercased()) else { return false }
         return type.conforms(to: .audio) || type.conforms(to: .audiovisualContent)
+    }
+
+    private func supportedFiles(_ urls: [URL]) -> [URL] {
+        urls.filter { url in
+            guard Self.isSupported(url) else {
+                recordError("Can't import \(url.lastPathComponent). Choose an audio or video file.")
+                return false
+            }
+            return true
+        }
     }
 
     /// Returns the IDs of the created documents.
@@ -85,7 +95,7 @@ final class Importer: ObservableObject {
         automaticExportDirectory: URL? = nil,
         automaticExportFormats: [ExportFormat] = []
     ) async -> [UUID] {
-        let supported = urls.filter(Self.isSupported)
+        let supported = supportedFiles(urls)
         guard !supported.isEmpty, begin(fileCount: supported.count) else { return [] }
         defer { activeCount -= 1 }
         var ids: [UUID] = []
@@ -131,8 +141,8 @@ final class Importer: ObservableObject {
         library: LibraryStore,
         queue: TranscriptionQueue
     ) async -> UUID? {
-        let supported = urls.filter(Self.isSupported)
-        guard !supported.isEmpty, begin(fileCount: supported.count) else { return nil }
+        let supported = supportedFiles(urls)
+        guard !supported.isEmpty, supported.count == urls.count, begin(fileCount: supported.count) else { return nil }
         defer { activeCount -= 1 }
 
         let parentNames = Set(supported.map { $0.deletingLastPathComponent().lastPathComponent })

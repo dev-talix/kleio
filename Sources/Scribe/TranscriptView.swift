@@ -64,8 +64,15 @@ func transcriptSpeakerGroupStarts(in rows: [TranscriptTimelineRow]) -> Set<UUID>
     return starts
 }
 
-/// The document view: header and tabs for a summary, transcript, and notes,
-/// with a player bar at the bottom.
+struct CallReadingPosition {
+    enum Panel { case summary, notes }
+    var panel: Panel = .summary
+    var isOpen = true
+    var scrollOffset: CGFloat = 0
+    var following = true
+    var hideTimeline = false
+}
+
 struct TranscriptView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var queue: TranscriptionQueue
@@ -83,8 +90,6 @@ struct TranscriptView: View {
         _savedPeople = ObservedObject(wrappedValue: savedPeople ?? .shared)
     }
 
-    @State private var title: String = ""
-    @FocusState private var titleFocused: Bool
     @State private var summaryConfigured = false
     @AppStorage("aiProvider") private var aiProvider = SummaryService.Provider.anthropic.rawValue
     @AppStorage("aiOllamaModel") private var aiOllamaModel = ""
@@ -94,7 +99,12 @@ struct TranscriptView: View {
     @State private var matchCase = false
     @State private var replaceResult: String?
     @State private var showPeople = false
-    @State private var showSpeakerStatus = false
+    @ObservedObject private var voices = VoiceProfileStore.shared
+    @AppStorage(VoiceProfileStore.voiceRecognitionEnabledKey) private var voiceRecognition = true
+    @State private var suggestions: [UUID: String] = [:]
+    @State private var showSearch = false
+    @FocusState private var searchFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var editingSpeaker: DocumentSpeaker?
     @State private var showVideo = true
     @State private var newSpeakerName = ""
@@ -104,35 +114,76 @@ struct TranscriptView: View {
     private var summaryError: String? { summaries.errors[document.id] }
     @State private var documentEditError: String?
     @State private var correctionSuggestions: [(wrong: String, right: String)] = []
-    @State private var selectedTab: DocumentTab = .transcript
+    @State private var position = CallReadingPosition()
+    @State private var scroll = ScrollPosition()
+    @State private var restored = false
+    @State private var focusComposer = false
+    @State private var jumpTo: TranscriptTimelineRow.ID?
+    @State private var lanes: [SpeakerLane] = []
+    @State private var sourceTimes: [String: TimeInterval] = [:]
+    @State private var narrowReader = false
+    @State private var timelineRows: [TranscriptTimelineRow] = []
+    @State private var groupStarts: Set<UUID> = []
 
-    private enum DocumentTab: String, CaseIterable, Identifiable {
-        case summary = "Summary"
-        case transcript = "Transcript"
-        case notes = "Notes"
-
-        var id: Self { self }
+    private var duration: TimeInterval {
+        playback.documentID == document.id && playback.duration > 0 ? playback.duration : document.duration
     }
 
-    private var visibleSegments: [TranscriptSegment] {
-        guard !transcriptSearch.isEmpty else { return document.segments }
-        let query = transcriptSearch.lowercased()
-        return document.segments.filter { $0.text.lowercased().contains(query) }
+    private var panelVisible: Bool { position.isOpen || showPeople }
+
+    private func updateTranscript() {
+        filterRows()
+        let times = document.segments.map(\.start) + (document.notes ?? []).map(\.time)
+        sourceTimes = Dictionary(times.map { ($0.clockString, $0) }, uniquingKeysWith: min)
     }
 
-    private var timelineRows: [TranscriptTimelineRow] {
-        filteredTranscriptTimelineRows(
+    private func updateLanes() {
+        lanes = SpeakerLane.lanes(in: document, duration: duration)
+    }
+
+    private func seek(_ time: TimeInterval) {
+        let target = max(0, min(time, duration))
+        playback.seek(to: target)
+        position.following = true
+        if narrowReader { showPeople = false; position.isOpen = false }
+        if !transcriptSearch.isEmpty {
+            transcriptSearch = ""
+            filterRows()
+        }
+        if let id = TranscriptTiming.activeSegmentID(in: document.segments, at: target) {
+            jumpTo = .segment(id)
+        } else {
+            jumpTo = timelineRows.min { abs($0.time - target) < abs($1.time - target) }?.id
+        }
+    }
+
+    private func openPanel(_ panel: CallReadingPosition.Panel) {
+        showPeople = false
+        position.panel = panel
+        position.isOpen = true
+    }
+
+    private func closePanel() {
+        if showPeople { showPeople = false }
+        else { position.isOpen = false }
+    }
+
+    private func compose(at time: TimeInterval) {
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        let drafts = library.drafts
+        let key = DocumentDrafts.Key(documentID: document.id, field: .newNote)
+        if drafts.text[key] == nil { drafts.noteTimes[document.id] = time }
+        openPanel(.notes)
+        focusComposer = true
+    }
+
+    private func filterRows() {
+        timelineRows = filteredTranscriptTimelineRows(
             segments: document.segments,
             notes: document.notes ?? [],
             search: transcriptSearch
         )
-    }
-
-    private var speakerGroupStarts: Set<UUID> {
-        // Search hits retain their own headings because omitted turns may
-        // belong to someone else.
-        if !transcriptSearch.isEmpty { return Set(visibleSegments.map(\.id)) }
-        return transcriptSpeakerGroupStarts(in: timelineRows)
+        groupStarts = transcriptSearch.isEmpty ? transcriptSpeakerGroupStarts(in: timelineRows) : []
     }
 
     private var activeSegmentID: UUID? {
@@ -159,7 +210,8 @@ struct TranscriptView: View {
                 .padding(.bottom, 12)
             }
             Divider()
-            tabContent
+            transcriptControls
+            reader
             Divider()
             if let error = playback.lastError {
                 HStack(alignment: .top, spacing: 8) {
@@ -169,6 +221,7 @@ struct TranscriptView: View {
                     Spacer(minLength: 8)
                     Button("Retry playback") {
                         Task {
+                            guard appState.selectedDocumentID == document.id else { return }
                             playback.unload()
                             await playback.load(document: document, folder: library.folder(for: document.id))
                         }
@@ -178,16 +231,18 @@ struct TranscriptView: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 8)
             }
-            PlayerBar(document: document)
+            PlayerBar(samples: playback.waveformSamples, seek: seek) { compose(at: playback.currentTime) }
         }
-        .background(Theme.paperBackground)
+        .background(Theme.cardBackground)
         .toolbar { toolbarContent }
         .task(id: document.id) {
-            title = document.title
-            selectedTab = hasSummary ? .summary : .transcript
-            summaryConfigured = await Task.detached(priority: .utility) { SummaryService.isConfigured }.value
+            guard !Task.isCancelled else { return }
+            updateLanes()
+            updateTranscript()
+            refreshSummaryConfigured()
             do {
-                try DocumentEditing.normalizeSpeakerIdentitiesOnOpen(documentID: document.id, library: library)
+                try DocumentEditing.normalizeSpeakerIdentitiesOnOpen(documentID: document.id, library: library, voices: voices)
+                refreshVoiceSuggestions()
             } catch {
                 // Background housekeeping on open, not a user action: log it
                 // instead of interrupting with an alert.
@@ -198,7 +253,18 @@ struct TranscriptView: View {
             }
             await playback.load(document: document, folder: library.folder(for: document.id))
         }
-        .onChange(of: selectedTab) { _, _ in refreshSummaryConfigured() }
+        .onAppear {
+            if let saved = appState.readingPositions[document.id] {
+                position = saved
+            }
+        }
+        .onChange(of: document.segments) { _, _ in updateLanes(); updateTranscript() }
+        .onChange(of: document.notes) { _, _ in updateTranscript() }
+        .onChange(of: transcriptSearch) { _, _ in
+            filterRows()
+            if transcriptSearch.isEmpty && jumpTo == nil { scroll.scrollTo(y: position.scrollOffset) }
+        }
+        .onChange(of: duration) { _, _ in updateLanes() }
         .onChange(of: aiProvider) { _, _ in refreshSummaryConfigured() }
         .onChange(of: aiOllamaModel) { _, _ in refreshSummaryConfigured() }
         .onReceive(NotificationCenter.default.publisher(for: .summaryConfigurationDidChange)) { _ in
@@ -207,20 +273,29 @@ struct TranscriptView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeMainNotification)) { _ in
             refreshSummaryConfigured()
         }
+        .onChange(of: document.speakers) { _, _ in updateLanes(); refreshVoiceSuggestions() }
+        .onChange(of: document.speakerAnalysisStatus) { _, _ in refreshVoiceSuggestions() }
+        .onChange(of: voices.profiles) { _, _ in refreshVoiceSuggestions() }
+        .onChange(of: voiceRecognition) { _, _ in refreshVoiceSuggestions() }
         .sheet(item: $editingSpeaker) { person in
-            SpeakerNameSheet(speaker: person, savedPeople: savedPeople.people) { name, savedID, savePerson in
-                try saveSpeakerName(person.id, name: name, savedPersonID: savedID, savePerson: savePerson)
+            SpeakerNameSheet(speaker: person, savedPeople: savedPeople.people,
+                             suggestion: suggestions[person.id],
+                             canRemember: voiceRecognition && document.voiceSample(for: person) != nil,
+                             voiceRecognition: voiceRecognition) { name, savedID, savePerson, remember in
+                try saveSpeakerName(person.id, name: name, savedPersonID: savedID,
+                                    savePerson: savePerson, remember: remember)
             }
         }
-        .onChange(of: summaries.completionCounts[document.id]) { _, _ in
-            selectedTab = .summary
-        }
         .onDisappear {
-            if titleFocused { commitTitle() }
-            if playback.documentID == document.id { playback.unload() }
-        }
-        .onChange(of: appState.selection) { _, _ in
-            correctionSuggestions = []
+            if library.document(id: document.id) != nil {
+                appState.readingPositions[document.id] = position
+            }
+            if playback.documentID == document.id && playback.isScrubbing {
+                playback.endScrub(at: playback.currentTime)
+            }
+            if playback.documentID == document.id && (appState.selection != .home || document.status != .ready) {
+                playback.unload()
+            }
         }
         .alert("Summary not saved", isPresented: summaryErrorBinding) {
             if summaries.pendingSaveIDs.contains(document.id) {
@@ -248,62 +323,130 @@ struct TranscriptView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            TextField("Title", text: $title)
-                .textFieldStyle(.plain)
-                .font(.system(size: 22, weight: .semibold))
-                .focused($titleFocused)
-                .onSubmit(commitTitle)
-                .onChange(of: titleFocused) { _, isFocused in
-                    if !isFocused { commitTitle() }
-                }
-                .onChange(of: document.title) { _, newTitle in
-                    if !titleFocused { title = newTitle }
-                }
-
+        VStack(spacing: 0) {
             HStack(spacing: 16) {
-                HStack(spacing: 6) {
-                    Text(document.createdAt.formatted(date: .abbreviated, time: .shortened))
-                    Text("·")
-                    Text(document.duration.clockString)
-                }
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .help(document.modelUsed.map { variant in
-                    "Transcribed with " + ModelManager.displayName(for: variant)
-                } ?? "Recording details")
-                Spacer(minLength: 0)
-                Picker("Document section", selection: $selectedTab) {
-                    ForEach(DocumentTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+                VStack(alignment: .leading, spacing: 8) {
+                    DocumentTextField(key: .init(documentID: document.id, field: .title), saved: document.title,
+                                      placeholder: "Title", axis: .horizontal)
+                        .font(Theme.displayTitle(size: 26))
+                    HStack(spacing: 16) {
+                        Label(document.createdAt.formatted(date: .abbreviated, time: .shortened), systemImage: "calendar")
+                        Label(duration.clockString, systemImage: "clock")
+                        if let app = document.recordingAppName { Label(app, systemImage: "macwindow") }
                     }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help(document.modelUsed.map { "Transcribed with " + ModelManager.displayName(for: $0) } ?? "Recording details")
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 230)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Button { showPeople.toggle() } label: {
+                    HStack(spacing: 7) {
+                        if lanes.isEmpty { Image(systemName: "person.2") }
+                        else {
+                            HStack(spacing: -7) {
+                                ForEach(lanes.prefix(3)) { lane in
+                                    SpeakerAvatar(person: lane.person, size: 27)
+                                        .overlay(Circle().stroke(Theme.cardBackground, lineWidth: 1.5))
+                                }
+                            }
+                        }
+                        Text(suggestions.isEmpty ? "People" : "People (\(suggestions.count))")
+                        Image(systemName: "chevron.down").font(.caption2)
+                    }
+                    .foregroundStyle(showPeople || !suggestions.isEmpty ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Identify, remember or merge speakers")
+                if lanes.count > 1 {
+                    Button { position.hideTimeline.toggle() } label: {
+                        Image(systemName: "waveform")
+                            .foregroundStyle(position.hideTimeline ? Color.secondary : .accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .help(position.hideTimeline ? "Show speaker timeline" : "Hide speaker timeline")
+                    .accessibilityLabel(position.hideTimeline ? "Show speaker timeline" : "Hide speaker timeline")
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 16)
+
+            if lanes.count > 1 && !position.hideTimeline {
+                SpeakerTimeline(lanes: lanes, samples: playback.waveformSamples, duration: duration,
+                                notes: document.notes ?? [], seek: seek)
             }
         }
-        .padding(.horizontal, 28)
-        .padding(.top, 18)
-        .padding(.bottom, 14)
     }
 
-    private var hasSummary: Bool {
-        guard let summary = document.summary else { return false }
-        return !summary.isEmpty
+    private func closeSearch() {
+        showSearch = false
+        showFindReplace = false
+        transcriptSearch = ""
     }
 
-    @ViewBuilder
-    private var tabContent: some View {
-        switch selectedTab {
-        case .summary:
-            summaryTab
-        case .transcript:
-            transcriptTab
-        case .notes:
-            NotesTab(document: document)
+    private var readingTools: some View {
+        HStack(spacing: 14) {
+            Text("Transcript").font(.system(size: 15, weight: .semibold))
+            Spacer(minLength: 0)
+            if !position.following && playback.isPlaying && !showSearch {
+                Button("Follow") { seek(playback.currentTime) }
+                    .help("Follow playback")
+            }
+            Button {
+                if showSearch { searchFocused = true }
+                else { showSearch = true }
+            } label: { Image(systemName: "magnifyingglass") }
+            .keyboardShortcut("f", modifiers: .command)
+            .accessibilityLabel("Find in transcript")
+            .help("Find in transcript (⌘F)")
+            Button { undoManager?.undo() } label: { Image(systemName: "arrow.uturn.backward") }
+                .disabled(isAnalyzingSpeakers || undoManager?.canUndo != true)
+                .accessibilityLabel("Undo")
+                .help("Undo")
+            if !panelVisible {
+                Divider().frame(height: 16)
+                Button { openPanel(.summary) } label: { Label("Summary", systemImage: "sparkles") }
+                Button { openPanel(.notes) } label: { Label("Notes", systemImage: "note.text") }
+            }
         }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 28)
+        .frame(height: 46)
+    }
+
+    private var panel: some View {
+        VStack(spacing: 0) {
+            if showPeople {
+                peopleInspector.padding(.horizontal, 16)
+            } else {
+                HStack(spacing: 12) {
+                    Picker("Call details", selection: $position.panel) {
+                        Text("Summary").tag(CallReadingPosition.Panel.summary)
+                        let count = document.notes?.count ?? 0
+                        Text(count > 0 ? "Notes (\(count))" : "Notes").tag(CallReadingPosition.Panel.notes)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    Button(action: closePanel) {
+                        Image(systemName: "xmark").font(.callout).foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(showSearch ? nil : .cancelAction)
+                    .accessibilityLabel("Close side panel")
+                    .help("Close side panel")
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                if position.panel == .summary {
+                    summaryTab
+                } else {
+                    NotesTab(document: document, focusComposer: $focusComposer, seek: seek, delete: deleteNote)
+                }
+            }
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Theme.paperBackground)
+        .overlay(alignment: .leading) { Divider() }
     }
 
     private var summaryTab: some View {
@@ -311,14 +454,6 @@ struct TranscriptView: View {
             if let summary = document.summary, !summary.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Label("Summary", systemImage: "sparkles")
-                                .font(.callout.bold())
-                            Spacer()
-                            Button("Regenerate", action: summarize)
-                                .buttonStyle(.bordered)
-                                .disabled(summaryRequestBlocked || document.segments.isEmpty)
-                        }
                         if document.summaryIsStale == true {
                             Label("Transcript changed since this summary was generated", systemImage: "exclamationmark.circle")
                                 .font(.headline)
@@ -340,7 +475,17 @@ struct TranscriptView: View {
                                     .padding(.top, 8)
                             }
                         } else {
-                            SummaryMarkdownView(markdown: summary)
+                            SummaryMarkdownView(markdown: summary, fontSize: 14, times: sourceTimes)
+                                .lineSpacing(3)
+                                .environment(\.summaryActions, SummaryActions(
+                                    seek: seek, toggle: summaryRequestBlocked ? nil : toggleTask
+                                ))
+                        }
+                        if !summarizing {
+                            Button("Regenerate summary", action: summarize)
+                                .buttonStyle(.link)
+                                .disabled(summaryRequestBlocked || document.segments.isEmpty)
+                                .padding(.top, 6)
                         }
                         if summarizing {
                             HStack(spacing: 8) {
@@ -352,142 +497,163 @@ struct TranscriptView: View {
                             }
                         }
                     }
-                    .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Theme.cardBackground))
                     .padding(20)
                 }
             } else {
-                ContentUnavailableView {
-                    Label("No summary yet", systemImage: "sparkles")
-                } description: {
-                    Text("Generate a short overview of this transcript.")
-                } actions: {
-                    Button("Generate Summary", action: summarize)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(summaryRequestBlocked || document.segments.isEmpty)
+                VStack(spacing: 12) {
                     if summarizing {
+                        ProgressView().controlSize(.small)
+                        Text("Summarizing…").font(.headline)
                         Button("Cancel") { summaries.cancel(document.id) }
-                        ProgressView()
-                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "sparkles").font(.title2).foregroundStyle(.secondary)
+                        Text("No summary yet").font(.headline)
+                        if document.segments.isEmpty {
+                            Text("A summary needs a transcript.").foregroundStyle(.secondary)
+                        } else if summaryConfigured {
+                            Button("Generate Summary", action: summarize)
+                                .buttonStyle(.borderedProminent)
+                                .disabled(summaryRequestBlocked)
+                        } else {
+                            Text("Choose a summary provider to get started.").foregroundStyle(.secondary)
+                            Button("Open AI Settings") { SettingsPane.select(.ai); openSettings() }
+                        }
                     }
                 }
+                .multilineTextAlignment(.center)
+                .padding(20)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var transcriptTab: some View {
+    private var reader: some View {
         GeometryReader { geometry in
-            let showsInlineInspector = geometry.size.width >= 880
-            VStack(spacing: 0) {
-                transcriptControls(inlineInspector: showsInlineInspector)
-                HStack(spacing: 0) {
-                    VStack(spacing: 0) {
-                        if showVideo, !(document.videoTracks ?? []).isEmpty {
-                            RecordingVideoView(player: playback.player)
-                                .frame(height: min(220, geometry.size.height * 0.4))
-                                .background(.black)
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
-                                .padding(.horizontal, 28)
-                                .padding(.top, 6)
-                                .padding(.bottom, 12)
-                        }
-                        segmentList
+            let narrow = geometry.size.width < 710
+            let width = min(420, max(290, geometry.size.width * 0.37))
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    readingTools
+                    if showVideo, !(document.videoTracks ?? []).isEmpty {
+                        RecordingVideoView(player: playback.player)
+                            .frame(height: min(220, geometry.size.height * 0.38))
+                            .background(.black)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .padding(.horizontal, 28)
+                            .padding(.bottom, 12)
                     }
-                    if showPeople && showsInlineInspector {
-                        Divider()
-                        peopleInspector
-                            .frame(width: 244)
-                            .padding(.horizontal, 18)
-                    }
+                    segmentList
                 }
+                .frame(maxWidth: .infinity)
+                .allowsHitTesting(!(narrow && panelVisible))
+                .accessibilityHidden(narrow && panelVisible)
+                if !narrow && panelVisible {
+                    panel.frame(width: width).transition(.move(edge: .trailing))
+                }
+            }
+            .overlay(alignment: .trailing) {
+                if narrow && panelVisible {
+                    ZStack(alignment: .trailing) {
+                        Color.black.opacity(0.12).onTapGesture { closePanel() }
+                        panel.frame(width: min(360, geometry.size.width * 0.62))
+                    }
+                    .transition(.move(edge: .trailing))
+                }
+            }
+            .clipped()
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: panelVisible)
+            .onChange(of: narrow, initial: true) { _, compact in
+                narrowReader = compact
+                if compact && !showPeople && !focusComposer { position.isOpen = false }
             }
         }
     }
 
-    private func transcriptControls(inlineInspector: Bool) -> some View {
+    private var transcriptControls: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 14) {
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField("Find in transcript", text: $transcriptSearch)
-                        .textFieldStyle(.plain)
+            if showSearch || showFindReplace {
+                HStack(spacing: 12) {
+                    if showFindReplace {
+                        findReplaceBar
+                    } else {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("Find in transcript", text: $transcriptSearch)
+                            .textFieldStyle(.plain)
+                            .focused($searchFocused)
+                        if !transcriptSearch.isEmpty {
+                            let count = timelineRows.count
+                            Text(count == 1 ? "1 result" : "\(count) results").foregroundStyle(.secondary)
+                        }
+                        Button("Replace") { showFindReplace = true }
+                    }
+                    Button {
+                        closeSearch()
+                    } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close search")
+                    .keyboardShortcut(.cancelAction)
                 }
-                .font(.callout)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .frame(maxWidth: 220)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
-                Button {
-                    showFindReplace.toggle()
-                } label: {
-                    Image(systemName: "arrow.left.arrow.right")
+                .padding(.vertical, 10)
+                .task(id: showFindReplace) {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    searchFocused = true
                 }
-                .buttonStyle(.borderless)
-                .keyboardShortcut("f", modifiers: [.command, .shift])
-                .accessibilityLabel("Find and replace")
-                .help("Find and replace")
-                Spacer(minLength: 0)
-                if document.segments.contains(where: { $0.source != .microphone }) || document.speakerAnalysisStatus == .failed {
-                    speakerStatusControl
-                }
-                Button {
-                    undoManager?.undo()
-                } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                }
-                .buttonStyle(.borderless)
-                .disabled(undoManager?.canUndo != true)
-                .accessibilityLabel("Undo")
-                .help("Undo")
-                Button {
-                    withAnimation { showPeople.toggle() }
-                } label: {
-                    Label("People", systemImage: "person.2")
-                }
-                .buttonStyle(.borderless)
-                .foregroundStyle(showPeople ? Color.accentColor : .secondary)
-                .help("Name or merge speakers")
-                .popover(isPresented: Binding(
-                    get: { showPeople && !inlineInspector },
-                    set: { if !inlineInspector { showPeople = $0 } }
-                ), arrowEdge: .bottom) {
-                    peopleInspector
-                        .padding(.horizontal, 18)
-                        .frame(width: 300, height: 460)
-                }
+                .onExitCommand(perform: closeSearch)
             }
-            if showFindReplace { findReplaceBar }
+            if !showPeople && (isAnalyzingSpeakers || document.speakerAnalysisStatus == .failed || !suggestions.isEmpty) {
+                HStack(spacing: 12) {
+                    if isAnalyzingSpeakers {
+                        ProgressView().controlSize(.small)
+                        Text(speakerAnalysisTitle)
+                    } else if suggestions.count == 1, let (id, name) = suggestions.first,
+                              let speaker = remoteSpeakers.first(where: { $0.id == id }) {
+                        Label("Possible match for \(speaker.name)", systemImage: "waveform")
+                        Spacer()
+                        suggestionActions(speaker, name: name)
+                    } else {
+                        Label(suggestions.isEmpty ? speakerAnalysisTitle : "Possible voice matches", systemImage: "waveform")
+                        Spacer()
+                        Button("Review people") { showPeople = true }.buttonStyle(.link)
+                    }
+                }
+                .font(.callout).foregroundStyle(.secondary)
+                .padding(.vertical, 10)
+            }
             if let suggestion = correctionSuggestions.first {
                 correctionSuggestion(suggestion)
             }
         }
         .padding(.horizontal, 28)
-        .padding(.vertical, 12)
     }
 
     private var segmentList: some View {
-        let groupStarts = speakerGroupStarts
+        let rows = timelineRows
+        let showSpeaker = document.speakers?.isEmpty == false || document.hasSpeakerLabels
+        let active = activeSegmentID
+        let remote = remoteSpeakers
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(timelineRows) { row in
+                    ForEach(rows) { row in
                         switch row {
                         case .segment(let segment):
                             SegmentRow(
                                 segment: segment,
                                 speakerName: document.speakerName(for: segment),
                                 person: document.speakers?.first { $0.id == segment.speakerID },
-                                availableSpeakers: remoteSpeakers,
-                                showSpeaker: document.hasSpeakerLabels,
-                                startsSpeakerGroup: groupStarts.contains(segment.id),
+                                availableSpeakers: remote,
+                                showSpeaker: showSpeaker,
+                                startsSpeakerGroup: !transcriptSearch.isEmpty || groupStarts.contains(segment.id),
                                 canEditSpeaker: !isAnalyzingSpeakers,
-                                isActive: segment.id == activeSegmentID,
+                                isActive: segment.id == active,
                                 highlight: transcriptSearch,
-                                onSeek: { playback.seek(to: segment.start) },
-                                onEdit: { newText in commitSegmentEdit(segment.id, text: newText) },
+                                onSeek: { seek(segment.start) },
+                                onAddNote: { compose(at: segment.start) },
+                                editKey: .init(documentID: document.id, field: .segment(segment.id)),
+                                suggest: { correctionSuggestions = $0 },
                                 onSpeakerChange: { speakerID in
                                     _ = applySpeakerEdit("Assign speaker") { $0.assignSpeaker(to: segment.id, speakerID: speakerID) }
                                 },
@@ -497,23 +663,23 @@ struct TranscriptView: View {
                                     _ = applySpeakerEdit("Merge speakers") { $0.mergeSpeaker(id: source, into: target) }
                                 }
                             )
-                            .id(segment.id)
+                            .id(row.id)
                         case .note(let note):
                             MeetingNoteRow(
                                 note: note,
                                 highlight: transcriptSearch,
-                                onSeek: { playback.seek(to: note.time) },
-                                onEdit: { newText in commitNoteEdit(note.id, text: newText) },
+                                onSeek: { seek(note.time) },
+                                editKey: .init(documentID: document.id, field: .note(note.id)),
                                 onDelete: { deleteNote(note.id) }
                             )
-                            .padding(.vertical, 12)
-                            .id(note.id)
+                            .padding(.vertical, 6)
+                            .id(row.id)
                         }
                     }
                 }
-                .frame(maxWidth: 720)
-                .padding(.horizontal, 32)
-                .padding(.top, 6)
+                .scrollTargetLayout()
+                .frame(maxWidth: 740)
+                .padding(.horizontal, 28)
                 .padding(.bottom, 36)
                 .frame(maxWidth: .infinity)
             }
@@ -524,13 +690,40 @@ struct TranscriptView: View {
                         systemImage: "waveform.slash",
                         description: Text("The audio didn't contain any recognizable speech.")
                     )
-                } else if timelineRows.isEmpty {
+                } else if rows.isEmpty {
                     ContentUnavailableView.search(text: transcriptSearch)
                 }
             }
-            .onChange(of: activeSegmentID) { _, newValue in
-                if let newValue, playback.isPlaying {
-                    withAnimation { proxy.scrollTo(newValue, anchor: .center) }
+            .scrollPosition($scroll)
+            .onChange(of: timelineRows.isEmpty, initial: true) { _, empty in
+                guard !restored, !empty else { return }
+                restored = true
+                if position.following, playback.isPlaying, let activeSegmentID {
+                    proxy.scrollTo(TranscriptTimelineRow.ID.segment(activeSegmentID), anchor: .center)
+                } else if let offset = appState.readingPositions[document.id]?.scrollOffset, offset > 0 {
+                    scroll.scrollTo(y: offset)
+                }
+            }
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                max(0, geometry.contentOffset.y)
+            } action: { _, offset in
+                if restored && !showSearch { position.scrollOffset = offset }
+            }
+            .onScrollPhaseChange { _, phase in
+                if phase == .interacting { position.following = false }
+            }
+            .onChange(of: jumpTo) { _, target in
+                if let target {
+                    proxy.scrollTo(target, anchor: .center)
+                    jumpTo = nil
+                }
+            }
+            .onChange(of: active) { _, newValue in
+                if let newValue, playback.isPlaying, !playback.isScrubbing,
+                   position.following, !showSearch, !(NSApp.keyWindow?.firstResponder is NSTextView) {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(TranscriptTimelineRow.ID.segment(newValue), anchor: .center)
+                    }
                 }
             }
         }
@@ -538,7 +731,21 @@ struct TranscriptView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            Button { appState.selection = .home } label: {
+                Label("Recordings", systemImage: "chevron.left").labelStyle(.titleAndIcon)
+            }
+            .keyboardShortcut(showSearch || panelVisible ? nil : .cancelAction)
+            .help("Back to recordings")
+        }
         ToolbarItemGroup {
+            Button {
+                showFindReplace.toggle()
+                showSearch = true
+            } label: { Label("Find and replace", systemImage: "arrow.left.arrow.right") }
+            .keyboardShortcut("f", modifiers: [.command, .shift])
+            .help("Find and replace (⇧⌘F)")
+
             Button {
                 copyTranscript()
             } label: {
@@ -559,7 +766,6 @@ struct TranscriptView: View {
 
             if !(document.videoTracks ?? []).isEmpty {
                 Button {
-                    selectedTab = .transcript
                     showVideo.toggle()
                 } label: {
                     Label(showVideo ? "Hide video" : "Show video", systemImage: "video")
@@ -588,6 +794,7 @@ struct TranscriptView: View {
                 .foregroundStyle(.secondary)
             TextField("Find", text: $transcriptSearch)
                 .textFieldStyle(.roundedBorder)
+                .focused($searchFocused)
             Image(systemName: "arrow.right")
                 .foregroundStyle(.tertiary)
             TextField("Replace with", text: $replacementText)
@@ -636,44 +843,30 @@ struct TranscriptView: View {
         document.speakerAnalysisStatus == .running || document.status == .transcribing
     }
 
-    private var speakerStatusControl: some View {
-        Button { showSpeakerStatus.toggle() } label: {
-            HStack(spacing: 6) {
-                if isAnalyzingSpeakers {
-                    ProgressView().controlSize(.mini)
-                } else {
-                    Image(systemName: document.speakerAnalysisStatus == .failed ? "exclamationmark.circle" : "waveform")
-                }
-                Text(isAnalyzingSpeakers ? "Finding speakers" : document.speakerAnalysisStatus == .failed ? "Speakers need review" : "Speakers")
-                    .lineLimit(1)
+    private func refreshVoiceSuggestions() {
+        guard voiceRecognition, let current = library.document(id: document.id) else { suggestions = [:]; return }
+        suggestions = current.voiceMatches(using: voices).mapValues(\.name)
+    }
+
+    private func edit(_ person: DocumentSpeaker) {
+        showPeople = false
+        editingSpeaker = person
+    }
+
+    private func suggestionActions(_ person: DocumentSpeaker, name: String) -> some View {
+        HStack(spacing: 14) {
+            Button("Use \(name)") {
+                _ = applySpeakerEdit("Confirm voice match") { $0.renameSpeaker(id: person.id, to: name) }
             }
-            .font(.caption)
-            .foregroundStyle(document.speakerAnalysisStatus == .failed ? Color.orange : .secondary)
-        }
-        .buttonStyle(.borderless)
-        .help(document.speakerAnalysisError ?? speakerAnalysisTitle)
-        .popover(isPresented: $showSpeakerStatus, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(speakerAnalysisTitle).font(.headline)
-                if let error = document.speakerAnalysisError, document.speakerAnalysisStatus == .failed {
-                    Text(error).textSelection(.enabled)
-                }
-                if document.speakerEditsApplied == true {
-                    Text("Speaker corrections apply to this recording. Retrying keeps your corrections.")
-                        .foregroundStyle(.secondary)
-                }
-                if !isAnalyzingSpeakers {
-                    Button(document.speakerAnalysisStatus == .failed ? "Retry speaker analysis" : "Analyze speakers") {
-                        queue.retrySpeakerAnalysis(document.id)
-                    }
-                    .disabled(document.segments.isEmpty)
-                    .help("Run local speaker analysis without transcribing the audio again")
-                }
+            .help("Apply to \(person.name) in this recording only")
+            Button("Dismiss") {
+                _ = applySpeakerEdit("Dismiss voice match") { $0.dismissVoiceSuggestion(for: person.id) }
             }
-            .font(.callout)
-            .padding(18)
-            .frame(width: 330, alignment: .leading)
+            .foregroundStyle(.secondary)
+            .help("Skip this speaker in this recording")
         }
+        .buttonStyle(.link)
+        .disabled(isAnalyzingSpeakers)
     }
 
     private var speakerAnalysisTitle: String {
@@ -693,37 +886,34 @@ struct TranscriptView: View {
                     HStack {
                         Text("People").font(.headline)
                         Spacer()
-                        Button { withAnimation { showPeople = false } } label: {
+                        Button { showPeople = false } label: {
                             Image(systemName: "xmark")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .keyboardShortcut(showSearch ? nil : .cancelAction)
                         .accessibilityLabel("Close people")
                         .help("Close people")
                     }
-                    Text("Name a speaker or combine duplicate labels.")
+                    Text("Select a speaker to edit their name or remember their voice.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 VStack(spacing: 0) {
                     ForEach(document.speakers ?? []) { person in
                         HStack(spacing: 9) {
-                            Image(systemName: person.isMicrophone ? "mic.fill" : "person.fill")
-                                .font(.caption)
-                                .frame(width: 30, height: 30)
-                                .foregroundStyle(speakerTint(person.id, isMicrophone: person.isMicrophone))
-                                .background(speakerTint(person.id, isMicrophone: person.isMicrophone).opacity(0.12), in: Circle())
+                            SpeakerAvatar(person: person, size: 32)
                             VStack(alignment: .leading, spacing: 3) {
                                 if person.isMicrophone {
                                     Text(person.name).font(.callout.weight(.medium))
                                 } else {
-                                    Button(person.name) { editingSpeaker = person }
+                                    Button(person.name) { edit(person) }
                                         .buttonStyle(.plain)
                                         .font(.callout.weight(.medium))
                                         .disabled(isAnalyzingSpeakers)
                                 }
-                                Text(person.isMicrophone ? "Your microphone" : speakerTurnCount(person.id))
+                                Text(person.isMicrophone ? "Your microphone" : person.matchedVoiceLabel != nil ? "Voice match" : speakerTurnCount(person.id))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -748,6 +938,10 @@ struct TranscriptView: View {
                         .padding(11)
                         .contextMenu {
                             if !person.isMicrophone { speakerActions(person) }
+                        }
+                        if let suggestion = suggestions[person.id] {
+                            suggestionActions(person, name: suggestion)
+                                .padding(.bottom, 10)
                         }
                         if person.id != document.speakers?.last?.id {
                             Divider().padding(.leading, 50)
@@ -786,9 +980,31 @@ struct TranscriptView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Text("Names are optional. Speaker changes keep the original audio and timing.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if document.segments.contains(where: { $0.source != .microphone }) {
+                    Divider()
+                    Text(speakerAnalysisTitle).font(.callout.weight(.medium))
+                    if let error = document.speakerAnalysisError {
+                        Text(error).font(.callout).textSelection(.enabled)
+                    }
+                    if !isAnalyzingSpeakers {
+                        if SpeakerDiarizer.modelsReady(for: .selected) {
+                            Button(document.speakerAnalysisStatus == .failed ? "Retry speaker analysis" : "Analyze speakers") {
+                                queue.retrySpeakerAnalysis(document.id)
+                            }
+                            .disabled(document.segments.isEmpty || queue.pendingSaveIDs.contains(document.id))
+                            Text("Keep your corrections and transcript. Community-1 can match remembered voices.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("Download Community-1 to match voices on this Mac.").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Button("Speaker settings…") {
+                    showPeople = false
+                    SettingsPane.select(.speakers)
+                    openSettings()
+                }
+                .buttonStyle(.link)
             }
             .padding(.vertical, 16)
         }
@@ -796,7 +1012,7 @@ struct TranscriptView: View {
 
     @ViewBuilder
     private func speakerActions(_ person: DocumentSpeaker) -> some View {
-        Button("Edit name…") { editingSpeaker = person }
+        Button("Edit name…") { edit(person) }
             .disabled(isAnalyzingSpeakers)
         if remoteSpeakers.contains(where: { $0.id != person.id }) {
             Menu("Merge into") {
@@ -815,50 +1031,9 @@ struct TranscriptView: View {
         return count == 0 ? "Not assigned yet" : count == 1 ? "1 turn" : "\(count) turns"
     }
 
-    private func commitTitle() {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            title = document.title
-            return
-        }
-        title = trimmed
-        do {
-            _ = try DocumentEditing.updateTitle(trimmed, documentID: document.id, library: library)
-        } catch {
-            documentEditError = error.localizedDescription
-        }
-    }
-
     private func refreshSummaryConfigured() {
         Task {
             summaryConfigured = await Task.detached(priority: .utility) { SummaryService.isConfigured }.value
-        }
-    }
-
-    private func commitSegmentEdit(_ segmentID: UUID, text: String) -> Bool {
-        do {
-            if let suggestions = try DocumentEditing.commitSegmentEdit(
-                text, segmentID: segmentID, documentID: document.id, library: library,
-                existingRules: replacements.rules
-            ) {
-                correctionSuggestions = suggestions
-            }
-            return true
-        } catch {
-            documentEditError = error.localizedDescription
-            return false
-        }
-    }
-
-    private func commitNoteEdit(_ noteID: UUID, text: String) -> Bool {
-        do {
-            _ = try DocumentEditing.updateNoteText(
-                text, noteID: noteID, documentID: document.id, library: library
-            )
-            return true
-        } catch {
-            documentEditError = error.localizedDescription
-            return false
         }
     }
 
@@ -881,7 +1056,11 @@ struct TranscriptView: View {
         }
     }
 
-    private func saveSpeakerName(_ id: UUID, name: String, savedPersonID: UUID?, savePerson: Bool) throws {
+    private func saveSpeakerName(_ id: UUID, name: String, savedPersonID: UUID?, savePerson: Bool, remember: Bool) throws {
+        let sample = library.document(id: document.id).flatMap { current in
+            current.speakers?.first(where: { $0.id == id }).flatMap { current.voiceSample(for: $0) }
+        }
+        if remember && (sample == nil || !voices.isRecognitionEnabled) { throw DocumentEditing.Failure.speakerUnavailable }
         _ = try DocumentEditing.renameSpeaker(
             id,
             to: name,
@@ -892,8 +1071,11 @@ struct TranscriptView: View {
             savedPeople: savedPeople,
             undoManager: undoManager,
             actionName: "Rename speaker",
-            onUndoFailure: { documentEditError = $0 }
+            onUndoFailure: { [weak library] in library?.lastError = $0 }
         )
+        if remember, let sample, !voices.learn(name: name, embedding: sample) {
+            throw DocumentEditing.Failure.save("The name was saved, but the voice was not. " + (voices.lastError ?? "Try again."))
+        }
     }
 
     private func applySpeakerEdit(_ actionName: String, change: (inout ScribeDocument) -> Bool) -> Bool {
@@ -903,7 +1085,7 @@ struct TranscriptView: View {
                 library: library,
                 undoManager: undoManager,
                 actionName: actionName,
-                onUndoFailure: { documentEditError = $0 },
+                onUndoFailure: { [weak library] in library?.lastError = $0 },
                 change: change
             )
             return true
@@ -914,7 +1096,7 @@ struct TranscriptView: View {
     }
 
     private func replaceAll() {
-        guard !transcriptSearch.isEmpty else { return }
+        guard !transcriptSearch.isEmpty, library.drafts.saveAll(in: library, documentID: document.id) else { return }
         let options: String.CompareOptions = matchCase ? [] : [.caseInsensitive]
         do {
             let changedSegments = try DocumentEditing.replaceAll(
@@ -938,7 +1120,21 @@ struct TranscriptView: View {
         NSPasteboard.general.setString(Exporter.render(document, as: .txt), forType: .string)
     }
 
+    private func toggleTask(_ index: Int) {
+        guard let original = document.summary, var latest = library.document(id: document.id),
+              !summaryRequestBlocked, latest.summary == original, latest.summaryIsStale != true,
+              let updated = SummaryMarkdown.togglingTask(in: original, block: index) else { return }
+        latest.summary = updated
+        library.update(latest)
+    }
+
     private func summarize() {
+        openPanel(.summary)
+        guard summaryConfigured else {
+            SettingsPane.select(.ai)
+            openSettings()
+            return
+        }
         summaries.start(document.id)
     }
 
@@ -948,13 +1144,21 @@ private struct SpeakerNameSheet: View {
     @Environment(\.dismiss) private var dismiss
     let speaker: DocumentSpeaker
     let savedPeople: [SavedPerson]
-    let onSave: (String, UUID?, Bool) throws -> Void
+    let suggestion: String?
+    let canRemember: Bool
+    let voiceRecognition: Bool
+    let onSave: (String, UUID?, Bool, Bool) throws -> Void
+    @State private var remember = false
     @State private var name: String
     @State private var selectedPersonID: UUID?
     @State private var savePerson = false
     @State private var error: String?
 
-    init(speaker: DocumentSpeaker, savedPeople: [SavedPerson], onSave: @escaping (String, UUID?, Bool) throws -> Void) {
+    init(speaker: DocumentSpeaker, savedPeople: [SavedPerson], suggestion: String?,
+         canRemember: Bool, voiceRecognition: Bool, onSave: @escaping (String, UUID?, Bool, Bool) throws -> Void) {
+        self.suggestion = suggestion
+        self.canRemember = canRemember
+        self.voiceRecognition = voiceRecognition
         self.speaker = speaker
         self.savedPeople = savedPeople
         self.onSave = onSave
@@ -966,11 +1170,15 @@ private struct SpeakerNameSheet: View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 5) {
                 Text("Name this speaker").font(.title2.bold())
-                Text("Changes apply to this recording.")
+                Text(speaker.matchedVoiceLabel == nil ? "A name change applies to this recording." : "Kleio matched this voice. You can correct the name here.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 12) {
+                if let suggestion {
+                    Button("Use " + suggestion) { name = suggestion }
+                        .buttonStyle(.link)
+                }
                 TextField("Speaker name", text: $name)
                     .textFieldStyle(.roundedBorder)
                     .onChange(of: name) { _, updated in
@@ -991,8 +1199,20 @@ private struct SpeakerNameSheet: View {
                     }
                 }
                 if selectedPersonID == nil {
-                    Toggle("Save person for other recordings", isOn: $savePerson)
-                        .font(.callout)
+                    Toggle("Save name in People", isOn: remember ? .constant(true) : $savePerson)
+                        .font(.callout).disabled(remember)
+                }
+                if canRemember {
+                    Toggle("Remember this voice on this Mac", isOn: $remember)
+                    Text("Use this name for clear voice matches. Review uncertain matches in People.")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text(voiceRecognition ? "Voice matching needs a distinct speaker with at least three seconds of speech. Use Analyze speakers with Community-1 in People." : "Voice matching is off in Speaker settings.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                if let label = speaker.matchedVoiceLabel {
+                    Button("Remove voice match") { name = label; remember = false; savePerson = false }
+                        .buttonStyle(.link)
                 }
             }
             if let error {
@@ -1004,7 +1224,7 @@ private struct SpeakerNameSheet: View {
                 Spacer()
                 Button("Save name") {
                     do {
-                        try onSave(name, selectedPersonID, savePerson)
+                        try onSave(name, selectedPersonID, savePerson || remember, remember)
                         dismiss()
                     } catch {
                         self.error = error.localizedDescription
@@ -1012,11 +1232,63 @@ private struct SpeakerNameSheet: View {
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || (remember && VoiceProfileStore.isPlaceholder(name.trimmingCharacters(in: .whitespacesAndNewlines))))
             }
         }
         .padding(24)
-        .frame(width: 390)
+        .frame(width: 400)
+    }
+}
+
+struct DocumentTextField: View {
+    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var replacements: ReplacementStore
+    @FocusState private var focused: Bool
+    let key: DocumentDrafts.Key
+    let saved: String
+    var placeholder = ""
+    var axis: Axis = .vertical
+    var focusOnAppear = false
+    var suggest: ([(wrong: String, right: String)]) -> Void = { _ in }
+    var onFinish: () -> Void = {}
+
+    var body: some View {
+        let drafts = library.drafts
+        let failed = drafts.failed.contains(key)
+        HStack(alignment: .firstTextBaseline) {
+            TextField(placeholder, text: Binding(
+                get: { drafts.text[key] ?? saved },
+                set: { drafts.text[key] = $0 }
+            ), axis: axis)
+            .textFieldStyle(.plain)
+            .focused($focused)
+            .onAppear { if focusOnAppear { focused = true } }
+            .onSubmit { commit() }
+            .onChange(of: focused) { _, active in
+                if !active && !drafts.failed.contains(key) { commit() }
+            }
+            .onDisappear {
+                if drafts.text[key] != nil && !drafts.failed.contains(key) { commit() }
+            }
+            if failed {
+                Button("Retry Save") { commit() }
+                    .font(.caption)
+                    .buttonStyle(.link)
+                    .accessibilityLabel("Retry saving this edit")
+                Button("Revert") {
+                    drafts.discard(key)
+                    onFinish()
+                }
+                .font(.caption)
+                .buttonStyle(.link)
+                .help("Discard this unsaved edit")
+            }
+        }
+    }
+
+    private func commit() {
+        if library.drafts.save(key, in: library, rules: replacements.rules, suggest: suggest) { onFinish() }
     }
 }
 
@@ -1031,109 +1303,116 @@ struct SegmentRow: View {
     let isActive: Bool
     let highlight: String
     let onSeek: () -> Void
-    let onEdit: (String) -> Bool
+    let onAddNote: () -> Void
+    let editKey: DocumentDrafts.Key
+    let suggest: ([(wrong: String, right: String)]) -> Void
     let onSpeakerChange: (UUID) -> Void
     let onRename: () -> Void
     let onMerge: (UUID) -> Void
 
-    @State private var text: String = ""
+    @EnvironmentObject private var library: LibraryStore
     @State private var isEditing = false
-    @FocusState private var focused: Bool
 
     private var isMicrophone: Bool { segment.source == .microphone || person?.isMicrophone == true }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if showSpeaker && startsSpeakerGroup {
-                HStack(spacing: 8) {
-                    if isMicrophone {
-                        Label(speakerName, systemImage: "mic.fill")
-                            .foregroundStyle(.blue)
-                            .help("Your microphone always belongs to you")
-                    } else {
-                        Button(action: onRename) {
-                            Text(speakerName.isEmpty ? "Speaker" : speakerName)
-                                .foregroundStyle(speakerTint(person?.id, isMicrophone: false))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canEditSpeaker || person == nil)
-                        .help("Name this speaker")
-                        .contextMenu { speakerMenu }
-                        Menu { speakerMenu } label: {
-                            Image(systemName: "ellipsis")
-                                .foregroundStyle(.secondary)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .frame(width: 20)
-                        .disabled(!canEditSpeaker)
-                        .accessibilityLabel("Speaker actions for " + speakerName)
-                        .help("Rename or merge this speaker")
-                    }
-                    Spacer()
+        let heading = showSpeaker && startsSpeakerGroup
+        HStack(alignment: .top, spacing: 12) {
+            if showSpeaker {
+                ZStack {
+                    if heading, let person { SpeakerAvatar(person: person, size: 34) }
                 }
-                .font(.system(size: 13, weight: .semibold))
-                .padding(.top, 20)
-                .padding(.bottom, 6)
+                .frame(width: 34)
             }
-            HStack(alignment: .firstTextBaseline, spacing: 20) {
-                if !highlight.isEmpty && !isEditing {
-                    Text(highlightedTranscriptText(text, query: highlight))
+            VStack(alignment: .leading, spacing: 5) {
+                if heading {
+                    HStack(spacing: 8) {
+                        if isMicrophone {
+                            Text(speakerName)
+                                .foregroundStyle(.blue)
+                                .help("Your microphone always belongs to you")
+                        } else {
+                            Button(action: onRename) {
+                                Text(speakerName.isEmpty ? "Speaker" : speakerName)
+                                    .foregroundStyle(speakerTint(person))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!canEditSpeaker || person == nil)
+                            .help("Edit the name or remember this voice")
+                            if person?.matchedVoiceLabel != nil {
+                                Image(systemName: "waveform.badge.checkmark")
+                                    .foregroundStyle(speakerTint(person))
+                                    .accessibilityLabel("Voice match")
+                                    .help("Matched on this Mac. Click the name to correct it.")
+                            }
+                            Menu { speakerMenu } label: {
+                                Image(systemName: "ellipsis").foregroundStyle(.secondary)
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .frame(width: 20)
+                            .disabled(!canEditSpeaker)
+                            .accessibilityLabel("Speaker actions for " + speakerName)
+                            .help("Rename, merge or reassign")
+                        }
+                        Spacer()
+                        turnActions
+                    }
+                    .lineLimit(1)
+                    .font(.system(size: 14, weight: .semibold))
+                }
+                if !highlight.isEmpty && !isEditing && !library.drafts.failed.contains(editKey) {
+                    Text(highlightedTranscriptText(segment.text, query: highlight))
                         .font(.system(size: 16))
                         .lineSpacing(5)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
-                        .onTapGesture {
-                            isEditing = true
-                            DispatchQueue.main.async { focused = true }
-                        }
+                        .onTapGesture { isEditing = true }
                 } else {
-                    TextField("", text: $text, axis: .vertical)
-                        .textFieldStyle(.plain)
+                    DocumentTextField(key: editKey, saved: segment.text, focusOnAppear: isEditing,
+                                      suggest: suggest, onFinish: { isEditing = false })
                         .font(.system(size: 16))
                         .lineSpacing(5)
-                        .focused($focused)
-                        .onSubmit {
-                            _ = onEdit(text)
-                            isEditing = false
-                        }
-                        .onChange(of: focused) { _, isFocused in
-                            if !isFocused {
-                                _ = onEdit(text)
-                                isEditing = false
-                            }
-                        }
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Button(action: onSeek) {
-                    Text(segment.start.clockString)
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(isActive ? Color.accentColor : .secondary)
-                }
-                .buttonStyle(.plain)
-                .frame(width: 44, alignment: .trailing)
-                .help(isMicrophone ? "Jump playback here" : "Jump playback here. Right-click for speaker actions.")
-                .contextMenu {
-                    if !isMicrophone { speakerMenu }
-                }
             }
-            .padding(.vertical, 5)
-            .overlay(alignment: .leading) {
-                if isActive {
-                    RoundedRectangle(cornerRadius: 1)
-                        .fill(Color.accentColor)
-                        .frame(width: 2)
-                        .offset(x: -12)
-                        .allowsHitTesting(false)
-                }
+            if !heading { turnActions }
+        }
+        .padding(.vertical, 6)
+        .background {
+            if isActive {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color.accentColor.opacity(0.08))
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(.tint).frame(width: 3).padding(.vertical, 8)
+                    }
+                    .padding(.horizontal, -10)
             }
         }
+        .padding(.top, heading ? 6 : 0)
         .contextMenu {
+            Button("Add note here", action: onAddNote)
             if !isMicrophone { speakerMenu }
         }
-        .onAppear { text = segment.text }
-        .onChange(of: segment.text) { _, newValue in
-            if !focused { text = newValue }
+    }
+
+    private var turnActions: some View {
+        HStack(spacing: 12) {
+            Button(action: onAddNote) {
+                Image(systemName: "square.and.pencil").font(.callout)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("Add note at \(segment.start.clockString)")
+            .help("Add a note to this turn")
+            Button(action: onSeek) {
+                Text(segment.start.clockString)
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(isActive ? Color.accentColor : .secondary)
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help("Jump playback here")
         }
     }
 
@@ -1191,11 +1470,36 @@ private enum SpeakerPalette {
     }
 }
 
-private func speakerTint(_ id: UUID?, isMicrophone: Bool) -> Color {
-    if isMicrophone { return .blue }
-    let value = (id?.uuidString ?? "").unicodeScalars.reduce(UInt64(5_381)) { ($0 &* 33) &+ UInt64($1.value) }
-    let index = Int(value % UInt64(SpeakerPalette.colors.count))
-    return SpeakerPalette.colors[index]
+func speakerTint(_ person: DocumentSpeaker?) -> Color {
+    guard let person, !person.isMicrophone else { return .blue }
+    let hash = person.name.lowercased().unicodeScalars.reduce(UInt64(5_381)) { ($0 &* 33) &+ UInt64($1.value) }
+    return SpeakerPalette.colors[Int(hash % UInt64(SpeakerPalette.colors.count))]
+}
+
+struct SpeakerAvatar: View {
+    let person: DocumentSpeaker
+    let size: CGFloat
+
+    private var initials: String {
+        if person.name.hasPrefix("Speaker "), let index = Int(person.name.dropFirst(8)) { return "\(index)" }
+        let parts = person.name.split(whereSeparator: \.isWhitespace)
+        guard let first = parts.first?.first else { return "?" }
+        return (String(first) + (parts.count > 1 ? String(parts.last?.prefix(1) ?? "") : "")).uppercased()
+    }
+
+    var body: some View {
+        let tint = speakerTint(person)
+        Group {
+            if person.isMicrophone { Image(systemName: "mic.fill") }
+            else { Text(initials).lineLimit(1).minimumScaleFactor(0.6) }
+        }
+        .font(.system(size: size * 0.4, weight: .semibold, design: .rounded))
+        .foregroundStyle(tint)
+        .frame(width: size, height: size)
+        .background(tint.opacity(0.14), in: Circle())
+        .background(Theme.cardBackground, in: Circle())
+        .accessibilityHidden(true)
+    }
 }
 
 private struct RecordingVideoView: NSViewRepresentable {
@@ -1219,12 +1523,11 @@ struct MeetingNoteRow: View {
     let note: MeetingNote
     var highlight: String = ""
     let onSeek: () -> Void
-    let onEdit: (String) -> Bool
+    let editKey: DocumentDrafts.Key
     let onDelete: () -> Void
 
-    @State private var text = ""
+    @EnvironmentObject private var library: LibraryStore
     @State private var isEditing = false
-    @FocusState private var focused: Bool
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -1237,17 +1540,14 @@ struct MeetingNoteRow: View {
             .help("Jump playback here")
             .frame(width: 56, alignment: .trailing)
 
-            Image(systemName: "pencil.line")
-                .foregroundStyle(Color.accentColor)
+            Button { isEditing = true } label: { Image(systemName: "note.text") }
+                .buttonStyle(.plain)
+                .foregroundStyle(.orange)
+                .accessibilityLabel("Edit note")
 
-            if isEditing {
-                TextField("Note", text: $text, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .focused($focused)
-                    .onSubmit(commitEdit)
-                    .onChange(of: focused) { _, isFocused in
-                        if !isFocused { commitEdit() }
-                    }
+            if isEditing || library.drafts.failed.contains(editKey) {
+                DocumentTextField(key: editKey, saved: note.text, placeholder: "Note",
+                                  focusOnAppear: isEditing, onFinish: { isEditing = false })
             } else if highlight.isEmpty {
                 Text(verbatim: note.text)
                     .textSelection(.enabled)
@@ -1260,37 +1560,29 @@ struct MeetingNoteRow: View {
         }
         .padding(.vertical, 7)
         .padding(.horizontal, 8)
-        .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.10)))
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.orange.opacity(0.10)))
         .contextMenu {
             Button("Edit") {
                 isEditing = true
-                DispatchQueue.main.async { focused = true }
             }
             Button("Delete", role: .destructive, action: onDelete)
         }
-        .onAppear { text = note.text }
-        .onChange(of: note.text) { _, newValue in
-            if !focused { text = newValue }
-        }
-    }
-
-    private func commitEdit() {
-        if onEdit(text) { isEditing = false }
     }
 }
 
 /// Bottom playback bar: transport controls, scrubber, and speed.
 struct PlayerBar: View {
-    @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var playback: PlaybackController
-    let document: ScribeDocument
-    @State private var waveformSamples: [Float] = []
+    @EnvironmentObject private var recording: RecordingSession
+    let samples: [Float]
+    let seek: (TimeInterval) -> Void
+    let addNote: () -> Void
 
     private static let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
     var body: some View {
         HStack(spacing: 12) {
-            Button { playback.skip(by: -15) } label: {
+            Button { seek(playback.currentTime - 15) } label: {
                 Image(systemName: "gobackward.15")
             }
             .accessibilityLabel("Back 15 seconds")
@@ -1298,29 +1590,36 @@ struct PlayerBar: View {
 
             Button { playback.togglePlay() } label: {
                 Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 26))
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 36))
+                    .foregroundStyle(Color.accentColor)
             }
             .accessibilityLabel(playback.isPlaying ? "Pause" : "Play")
-            .help(playback.isPlaying ? "Pause" : "Play")
+            .disabled(recording.isBusy || playback.player == nil)
+            .help(recording.isBusy ? "Playback pauses during recording" : playback.isPlaying ? "Pause" : "Play")
 
-            Button { playback.skip(by: 15) } label: {
+            Button { seek(playback.currentTime + 15) } label: {
                 Image(systemName: "goforward.15")
             }
             .accessibilityLabel("Forward 15 seconds")
             .help("Forward 15 seconds")
 
-            Text("\(playback.currentTime.clockString) / \(playback.duration.clockString)")
+            Text(playback.currentTime.clockString)
                 .font(.system(size: 12).monospacedDigit())
                 .foregroundStyle(.secondary)
                 .fixedSize()
 
             StaticWaveformView(
-                samples: waveformSamples,
+                samples: samples,
                 progress: playback.duration > 0 ? playback.currentTime / playback.duration : 0,
-                onSeek: { playback.seek(to: $0 * playback.duration) }
+                onScrubChanged: { playback.scrub(to: $0 * playback.duration) },
+                onSeek: { seek($0 * playback.duration) }
             )
-            .frame(height: 28)
+            .frame(height: 38)
+
+            Text(playback.duration.clockString)
+                .font(.system(size: 12).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .fixedSize()
 
             Menu {
                 ForEach(Self.rates, id: \.self) { rate in
@@ -1340,26 +1639,17 @@ struct PlayerBar: View {
             .menuStyle(.borderlessButton)
             .frame(width: 48)
             .help("Playback speed")
+            Button(action: addNote) { Label("Add note", systemImage: "square.and.pencil") }
+                .fixedSize()
+                .buttonStyle(.bordered)
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .help("Add a note here (⇧⌘N)")
         }
         .buttonStyle(.borderless)
         .foregroundStyle(.secondary)
         .padding(.horizontal, 24)
         .padding(.vertical, 10)
         .background(.bar)
-        .task(id: document.id) {
-            waveformSamples = []
-            let folder = library.folder(for: document.id)
-            let tracks = document.tracks.map {
-                WaveformSampler.Track(
-                    url: folder.appendingPathComponent($0.fileName),
-                    startOffset: $0.startOffset ?? 0
-                )
-            }
-            let totalDuration: TimeInterval? = document.duration > 0 ? document.duration : nil
-            let samples = await WaveformSampler.samples(for: tracks, totalDuration: totalDuration)
-            guard !Task.isCancelled else { return }
-            waveformSamples = samples
-        }
     }
 
     private func rateLabel(_ rate: Float) -> String {

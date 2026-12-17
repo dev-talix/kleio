@@ -141,10 +141,7 @@ enum LibraryBackup {
             let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
             let doc = try decoder.decode(ScribeDocument.self, from: Data(contentsOf: url))
             guard url.deletingLastPathComponent().deletingLastPathComponent().resolvingSymlinksInPath() == library.resolvingSymlinksInPath(),
-                  url.deletingLastPathComponent().lastPathComponent == doc.id.uuidString,
-                  (doc.tracks.map(\.fileName) + (doc.videoTracks ?? []).map(\.fileName)).allSatisfy(safeFileName),
-                  Set(doc.segments.map(\.id)).count == doc.segments.count,
-                  Set((doc.speakers ?? []).map(\.id)).count == (doc.speakers ?? []).count else {
+                  doc.hasValidReferences(in: url.deletingLastPathComponent()) else {
                 throw BackupError.message("A recording in this backup has invalid file references or identifiers.")
             }
         }
@@ -221,8 +218,8 @@ enum LibraryBackup {
         let url = support.appendingPathComponent(".restore-journal.json")
         guard fm.fileExists(atPath: url.path) else { return }
         let journal = try JSONDecoder().decode(RestoreJournal.self, from: Data(contentsOf: url))
-        guard safeFileName(journal.stageName), journal.stageName.hasPrefix(".restore-stage-"),
-              safeFileName(journal.previousName), journal.previousName.hasSuffix(".kleiobackup"),
+        guard journal.stageName.isSafeFileName, journal.stageName.hasPrefix(".restore-stage-"),
+              journal.previousName.isSafeFileName, journal.previousName.hasSuffix(".kleiobackup"),
               journal.originals.allSatisfy(itemNames.contains) else { throw BackupError.message("The restore recovery record is invalid.") }
         if !journal.committed {
             let previous = support.appendingPathComponent("Backups/\(journal.previousName)")
@@ -476,7 +473,6 @@ enum LibraryBackup {
         defaults.setPersistentDomain(merged, forName: domain)
         defaults.synchronize()
     }
-    private static func safeFileName(_ name: String) -> Bool { !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\\") }
     private static func isInside(_ child: URL, _ parent: URL) -> Bool {
         let c = child.resolvingSymlinksInPath().path; let p = parent.resolvingSymlinksInPath().path
         return c == p || c.hasPrefix(p + "/")

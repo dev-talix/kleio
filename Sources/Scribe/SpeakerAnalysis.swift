@@ -11,6 +11,7 @@ enum SpeakerAnalysis {
         model: SpeakerDetectionModel,
         analyzeImports: Bool,
         splitAtSpeakerChanges: Bool = true,
+        sampleSingleVoice: Bool = false,
         infer: Inference
     ) async -> ScribeDocument {
         var result = document
@@ -52,6 +53,20 @@ enum SpeakerAnalysis {
                     result.segments[index].speakerID = nil
                 }
                 result.speakerModelUsed = "single-remote-speaker"
+                if sampleSingleVoice, model == .community1, tracks.count == 1 {
+                    do {
+                        let detection = try await infer(folder.appendingPathComponent(tracks[0].fileName), model, 1)
+                        if detection.voiceprints.count == 1 {
+                            voiceprints["Speaker 1"] = detection.voiceprints.values.first
+                            result.speakerModelUsed = model.rawValue
+                        }
+                    } catch is CancellationError {
+                        errors.append("Speaker analysis was cancelled.")
+                    } catch {
+                        // The caller already supplied the speaker count. A voice sample is optional.
+                        DiagLog.log("Single speaker voice sample unavailable: %@", error.localizedDescription)
+                    }
+                }
                 continue
             }
             do {
@@ -128,13 +143,19 @@ enum SpeakerAnalysis {
         guard analysis.speakerAnalysisStatus != .failed else { return updated }
         updated.detectedSpeakers = analysis.detectedSpeakers
         updated.detectedSpeakerAssignments = analysis.detectedSpeakerAssignments
-        let hasEdits = current.speakerEditsApplied == true
+        updated.speakerVoiceprints = analysis.speakerVoiceprints
+        // Older manifests can have named turns without a speaker edit flag.
+        let hasNamedTurns = current.segments.contains { turn in
+            guard turn.source != .microphone, let name = turn.speaker, !name.isEmpty,
+                  name != turn.source.speakerLabel, !VoiceProfileStore.isPlaceholder(name) else { return false }
+            return current.speakers?.first { $0.id == turn.speakerID }?.matchedVoiceLabel == nil
+        }
+        let hasEdits = current.speakerEditsApplied == true || hasNamedTurns
             || current.segments != baseline.segments || current.speakers != baseline.speakers
             || current.microphoneSpeakerName != baseline.microphoneSpeakerName
         if !hasEdits {
             updated.segments = analysis.segments
             updated.speakers = analysis.speakers
-            updated.speakerVoiceprints = analysis.speakerVoiceprints
             updated.knownSpeakers = analysis.knownSpeakers
         } else {
             // The analysis may have split a turn while the user was editing

@@ -404,6 +404,9 @@ struct CallSettings: View {
 }
 
 struct SpeakerSettings: View {
+    @ObservedObject private var voices = VoiceProfileStore.shared
+    @AppStorage(VoiceProfileStore.voiceRecognitionEnabledKey) private var recognition = true
+    @State private var forgetName: String?
     @AppStorage("microphoneSpeakerName") private var microphoneName = "Me"
     @AppStorage("expectedRemoteSpeakerCount") private var speakerCount = 0
     @AppStorage("automaticSpeakerRecognition") private var automaticSpeakerRecognition = false
@@ -423,10 +426,37 @@ struct SpeakerSettings: View {
             } header: {
                 Text("Speaker detection")
             } footer: {
-                SettingsNote("Rename and merge people in a transcript. Saved names stay on this Mac; corrections never change a voice fingerprint.")
+                SettingsNote("Use Community-1 to recognize familiar voices. You can also run Analyze speakers in an older transcript.")
+            }
+            Section {
+                Toggle("Match remembered voices", isOn: $recognition)
+                ForEach(voices.profiles) { profile in
+                    HStack {
+                        Text(profile.name)
+                        if profile.enrolled != true { Text("Inactive").foregroundStyle(.secondary) }
+                        Spacer()
+                        Button("Forget…") { forgetName = profile.name }
+                            .accessibilityLabel("Forget voice for \(profile.name)")
+                    }
+                }
+                if let error = voices.lastError {
+                    Text(error).foregroundStyle(.red)
+                }
+            } header: {
+                Text("Remembered voices")
+            } footer: {
+                SettingsNote("Click a speaker’s name in a transcript to remember their voice on this Mac. Kleio names strong matches and suggests other likely names in People. Corrections never train the model.")
             }
         }
         .formStyle(.grouped)
+        .confirmationDialog("Forget the voice for \(forgetName ?? "")?", isPresented: Binding(
+            get: { forgetName != nil }, set: { if !$0 { forgetName = nil } }
+        ), presenting: forgetName) { name in
+            Button("Forget voice", role: .destructive) { voices.delete(name: name) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Existing transcripts and saved names will stay the same.")
+        }
     }
 }
 
@@ -505,13 +535,17 @@ struct ModelSettings: View {
     var body: some View {
         Form {
             Section {
-                Picker("Transcription model", selection: $modelManager.selectedVariant) {
-                    ForEach(downloaded) { model in
-                        Text(model.displayName).tag(model.variant)
-                    }
-                    if !downloaded.contains(where: { $0.variant == modelManager.selectedVariant }) {
-                        Text(ModelManager.displayName(for: modelManager.selectedVariant))
-                            .tag(modelManager.selectedVariant)
+                if modelManager.downloadedVariants.isEmpty {
+                    Label("Download a model below to transcribe on this Mac.", systemImage: "arrow.down.circle")
+                } else {
+                    Picker("Transcription model", selection: $modelManager.selectedVariant) {
+                        ForEach(downloaded) { model in
+                            Text(model.displayName).tag(model.variant)
+                        }
+                        if !downloaded.contains(where: { $0.variant == modelManager.selectedVariant }) {
+                            Text(ModelManager.displayName(for: modelManager.selectedVariant))
+                                .tag(modelManager.selectedVariant)
+                        }
                     }
                 }
                 Picker("Unload when idle", selection: $idleUnloadMinutes) {
@@ -523,9 +557,9 @@ struct ModelSettings: View {
                     Text("After 1 hour").tag(60)
                 }
             } header: {
-                Text("In use")
+                Text("Transcription")
             } footer: {
-                SettingsNote("Used for meetings, imports, and watch folders. Unloading frees the model's memory after a stretch with no transcription; the next job reloads it in a few seconds.")
+                SettingsNote("Kleio uses the same model for recordings, imports and watch folders. Unloading frees memory between jobs.")
             }
 
             if !downloaded.isEmpty {
@@ -619,6 +653,7 @@ struct ModelRow: View {
     private var isDownloaded: Bool { modelManager.isDownloaded(model.variant) }
     private var isSelected: Bool { modelManager.selectedVariant == model.variant }
     private var progress: Double? { modelManager.downloadProgress[model.variant] }
+    private var downloadError: String? { modelManager.downloadErrors[model.variant] }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -634,6 +669,13 @@ struct ModelRow: View {
                     }
                 }
                 Text(model.detail).font(.caption).foregroundStyle(.secondary)
+                if let downloadError {
+                    Label(downloadError, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
             }
 
             Spacer(minLength: 12)
@@ -645,6 +687,7 @@ struct ModelRow: View {
             Group {
                 if let progress {
                     ProgressView(value: progress)
+                        .accessibilityLabel("Downloading \(model.displayName)")
                         .frame(width: 72)
                 } else if isDownloaded {
                     HStack(spacing: 8) {
@@ -670,8 +713,13 @@ struct ModelRow: View {
                     Button {
                         Task { await modelManager.download(model.variant) }
                     } label: {
-                        Label("Download", systemImage: "arrow.down.circle")
+                        if downloadError == nil {
+                            Label("Download", systemImage: "arrow.down.circle")
+                        } else {
+                            Label("Retry", systemImage: "arrow.clockwise")
+                        }
                     }
+                    .accessibilityLabel(downloadError == nil ? "Download \(model.displayName)" : "Retry downloading \(model.displayName)")
                 }
             }
             .controlSize(.small)

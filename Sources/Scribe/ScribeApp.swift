@@ -138,6 +138,7 @@ enum MainSelection: Hashable {
 final class AppState: ObservableObject {
     enum ImportMode { case files, podcast }
 
+    var readingPositions: [UUID: CallReadingPosition] = [:]
     @Published var selection: MainSelection = .home
     @Published var showImporter = false
     @Published var importMode: ImportMode = .files
@@ -209,6 +210,7 @@ struct ScribeApp: App {
                         importer.isBusy || queue.isBusy || summaries.isBusy || backups.isWorking
                     }
                     appDelegate.recording = recording
+                    appDelegate.saveEdits = { library.drafts.saveAll(in: library) }
                     appDelegate.finishRecording = {
                         await recording.prepareToQuit(library: library, queue: queue)
                         await importer.prepareToQuit()
@@ -216,7 +218,7 @@ struct ScribeApp: App {
                         let summariesSaved = await summaries.prepareToQuit()
                         let backupFinished = await backups.prepareToQuit()
                         let saved = !recording.isBusy && !importer.isBusy && !queue.isBusy && !summaries.isBusy && !backups.isWorking
-                            && transcriptSaved && summariesSaved && backupFinished
+                            && transcriptSaved && summariesSaved && backupFinished && library.drafts.saveAll(in: library)
                         if !saved { importer.resumeAfterCancelledQuit() }
                         return saved
                     }
@@ -314,6 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     weak var autoRecordArbiter: AutoRecordArbiter?
     weak var recording: RecordingSession?
     var finishRecording: (() async -> Bool)?
+    var saveEdits: (() -> Bool)?
     var hasBackgroundWork: (() -> Bool)?
     var willTerminate: (() -> Void)?
     private var terminating = false
@@ -323,6 +326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard saveEdits?() != false else { return .terminateCancel }
         guard recording?.isBusy == true || hasBackgroundWork?() == true else {
             return .terminateNow
         }

@@ -23,7 +23,7 @@ Recording, transcription, and speaker detection run locally. Models need a one-t
 | --- | --- |
 | Keep both sides of a call | Record a selected app and your microphone separately. Your microphone is always labelled as you. |
 | Record the screen too | Choose a window or display with the macOS picker. Video, audio, notes, and transcript seeking share a timeline. |
-| Put names to voices | Group remote speakers locally, rename or merge labels, and undo corrections without replacing transcript edits. |
+| Put names to voices | Choose whose voices to remember on this Mac. Kleio names strong matches and suggests less certain ones for review. |
 | Find a moment again | Edit timestamped text, search and replace, seek through the waveform, and adjust playback speed. |
 | Work with existing media | Import files, transcribe batches, use podcast participant tracks, or watch a folder for new recordings. |
 | Take the result elsewhere | Export TXT, Markdown, HTML, SRT, VTT, CSV, JSON, or copy to the clipboard. |
@@ -56,13 +56,15 @@ Installation options, version overrides, resource checks, and headless commands 
 
 ## Your first recording
 
-1. Open Settings → Models. Download and select a transcription model. Whisper supports vocabulary hints and translation to English; Parakeet's supported languages depend on the model.
+1. Click **Choose model** on Home or open Settings → Models. Kleio selects the first model you download. Whisper supports vocabulary hints and translation to English. Parakeet's supported languages depend on the model.
 2. In Settings → Audio Devices, choose your microphone and the output your call plays through. Set your microphone name in Settings → Speakers.
 3. Add an app shortcut on Home for your meeting app or browser.
-4. For a conversation with one other person, choose **One other person** to skip speaker detection. For multiple remote speakers, download a speaker model in Settings → Speakers.
+4. Choose **One other person** for a one-to-one call. Download **Community-1** in Settings → Speakers to separate multiple voices or match familiar ones.
 5. Turn video on if needed, then click your app shortcut to start. Choose a window or display with the macOS picker when prompted, and grant the requested recording permissions.
 
 Stop recording to review the transcript and speaker labels, add notes, and export. If a save fails, **Retry Save** uses the completed result still in memory. Finish pending saves before quitting. [Read the user guide →](docs/user-guide.md)
+
+Click a speaker name, enter a name, and select **Remember this voice on this Mac**. Use **People → Analyze speakers** if the recording has no voice samples yet. You can also do this on older recordings.
 
 ## Privacy and summaries
 

@@ -4,6 +4,55 @@ import XCTest
 
 final class DocumentEditingTests: XCTestCase {
     @MainActor
+    func testUncommittedEditsSurviveFailedSaveAndFlushOnQuit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = LibraryStore(baseURL: root)
+        var document = textDocument("Friday")
+        let note = MeetingNote(time: 0, text: "Review")
+        document.notes = [note]
+        XCTAssertTrue(library.add(document))
+        let line = DocumentDrafts.Key(documentID: document.id, field: .segment(document.segments[0].id))
+        let title = DocumentDrafts.Key(documentID: document.id, field: .title)
+        let memo = DocumentDrafts.Key(documentID: document.id, field: .note(note.id))
+        let drafts = library.drafts
+        drafts.text[line] = "Monday"
+        let backup = try blockManifest(for: document.id, in: library, suffix: "draft")
+        XCTAssertFalse(drafts.save(line, in: library))
+        XCTAssertFalse(drafts.saveAll(in: library))
+        XCTAssertFalse(library.delete(document))
+        XCTAssertEqual(drafts.text[line], "Monday")
+        XCTAssertTrue(drafts.failed.contains(line))
+        XCTAssertEqual(library.document(id: document.id)?.segments[0].text, "Friday")
+        try unblockManifest(for: document.id, in: library, backup: backup)
+        drafts.text[title] = "  Planning  "
+        drafts.text[memo] = "Review the design"
+        XCTAssertTrue(drafts.saveAll(in: library))
+        XCTAssertTrue(drafts.text.isEmpty)
+        XCTAssertTrue(drafts.failed.isEmpty)
+        let saved = try XCTUnwrap(LibraryStore(baseURL: root).document(id: document.id))
+        XCTAssertEqual(saved.title, "Planning")
+        XCTAssertEqual(saved.segments[0].text, "Monday")
+        XCTAssertEqual(saved.notes?.first?.text, "Review the design")
+    }
+
+    @MainActor
+    func testDeletedNoteCannotLeaveAnUnsavableDraft() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = LibraryStore(baseURL: root)
+        var document = textDocument("Hello")
+        let note = MeetingNote(time: 0, text: "Review")
+        document.notes = [note]
+        XCTAssertTrue(library.add(document))
+        let key = DocumentDrafts.Key(documentID: document.id, field: .note(note.id))
+        library.drafts.text[key] = "Edited"
+        XCTAssertTrue(try DocumentEditing.deleteNote(note.id, documentID: document.id, library: library))
+        XCTAssertTrue(library.drafts.saveAll(in: library))
+        XCTAssertTrue(library.drafts.text.isEmpty)
+    }
+
+    @MainActor
     func testTextAndNoteEditsRetryAfterManifestFailureAndPreserveNewerFields() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -148,6 +197,60 @@ final class DocumentEditingTests: XCTestCase {
         XCTAssertEqual(reopened.title, "Later title edit")
         XCTAssertEqual(reopened.segments[1].text, "Later transcript edit")
         XCTAssertTrue(undoManager.canRedo)
+
+        let redoBackup = try blockManifest(for: document.id, in: library, suffix: "redo")
+        undoFailure = nil
+        undoManager.redo()
+        await nextMainQueueTurn()
+        XCTAssertNotNil(undoFailure)
+        XCTAssertTrue(undoManager.canRedo)
+        XCTAssertFalse(undoManager.canUndo)
+        try unblockManifest(for: document.id, in: library, backup: redoBackup)
+        undoManager.redo()
+        XCTAssertEqual(library.document(id: document.id)?.segments[1].speaker, "Jordan")
+    }
+
+    @MainActor
+    func testSpeakerUndoSkipsDeletedOrReplacedTranscriptsAndWaitsForAnalysis() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = LibraryStore(baseURL: root)
+        let manager = UndoManager()
+        var failure: String?
+        func rename() throws -> ScribeDocument {
+            var document = speakerDocument()
+            document.normalizeSpeakerIdentities()
+            let id = try XCTUnwrap(document.segments[1].speakerID)
+            XCTAssertTrue(library.update(document))
+            XCTAssertTrue(try DocumentEditing.applySpeakerEdit(
+                documentID: document.id, library: library, undoManager: manager,
+                actionName: "Rename speaker", onUndoFailure: { failure = $0 },
+                change: { $0.renameSpeaker(id: id, to: "Jordan") }
+            ))
+            return try XCTUnwrap(library.document(id: document.id))
+        }
+
+        var busy = try rename()
+        busy.speakerAnalysisStatus = .running
+        XCTAssertTrue(library.update(busy))
+        manager.undo()
+        await nextMainQueueTurn()
+        XCTAssertNotNil(failure)
+        XCTAssertEqual(library.document(id: busy.id), busy)
+        XCTAssertTrue(manager.canUndo)
+        busy.speakerAnalysisStatus = nil
+        busy.segments[1].id = UUID()
+        XCTAssertTrue(library.update(busy))
+        manager.undo()
+        await nextMainQueueTurn()
+        XCTAssertEqual(library.document(id: busy.id), busy)
+        XCTAssertFalse(manager.canUndo)
+
+        let removed = try rename()
+        XCTAssertTrue(library.delete(removed))
+        manager.undo()
+        await nextMainQueueTurn()
+        XCTAssertFalse(manager.canUndo)
     }
 
     @MainActor
@@ -407,5 +510,29 @@ final class DocumentEditingTests: XCTestCase {
                 TranscriptSegment(start: 1, end: 2, text: "Morning", source: .system, speaker: "Speaker 1"),
             ]
         )
+    }
+}
+
+extension DocumentEditingTests {
+    @MainActor
+    func testPinnedDraftStaysAtItsOriginalTurnAndSurvivesSaveFailure() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = LibraryStore(baseURL: root)
+        let doc = textDocument("Friday")
+        XCTAssertTrue(library.add(doc))
+        let key = DocumentDrafts.Key(documentID: doc.id, field: .newNote)
+        library.drafts.noteTimes[doc.id] = 12.75
+        library.drafts.text[key] = "Review before Friday"
+        let blocked = try blockManifest(for: doc.id, in: library, suffix: "note")
+        XCTAssertFalse(library.drafts.saveAll(in: library))
+        XCTAssertEqual(library.drafts.noteTimes[doc.id], 12.75)
+        try FileManager.default.removeItem(at: library.folder(for: doc.id).appendingPathComponent("document.json"))
+        try FileManager.default.moveItem(at: blocked, to: library.folder(for: doc.id).appendingPathComponent("document.json"))
+        XCTAssertTrue(library.drafts.saveAll(in: library))
+        XCTAssertNil(library.drafts.noteTimes[doc.id])
+        let saved = LibraryStore(baseURL: root).document(id: doc.id)
+        XCTAssertEqual(saved?.notes?.first?.time, 12.75)
+        XCTAssertEqual(saved?.notes?.first?.text, "Review before Friday")
     }
 }

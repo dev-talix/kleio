@@ -61,6 +61,7 @@ final class TranscriptionQueue: ObservableObject {
     private var processingTask: Task<Void, Never>?
     private var preparingToQuit = false
     private weak var library: LibraryStore?
+    private weak var modelManager: ModelManager?
     private var optionsProvider: (() -> Options?)?
     private var cleanup: ([TranscriptSegment]) -> [TranscriptSegment] = { $0 }
     private var attendeeNamesProvider: ((String) -> [String])?
@@ -87,6 +88,7 @@ final class TranscriptionQueue: ObservableObject {
         replacementStore: ReplacementStore,
         attendeeNamesProvider: ((String) -> [String])? = nil
     ) {
+        self.modelManager = modelManager
         configure(library: library, options: { [weak modelManager] in
             guard let modelManager else { return nil }
             let language = UserDefaults.standard.string(forKey: "language") ?? ""
@@ -171,6 +173,11 @@ final class TranscriptionQueue: ObservableObject {
         if canReplaceTranscript(current, basedOn: baseline) {
             updated.segments = TranscriptTiming.chronologicalTurns(from: decoded)
             updated.speakers = nil
+            updated.speakerVoiceprints = nil
+            updated.detectedSpeakers = nil
+            updated.detectedSpeakerAssignments = nil
+            updated.speakerEditsApplied = nil
+            updated.knownSpeakers = nil
             updated.normalizeSpeakerIdentities()
             updated.transcriptionWarning = transcriptionWarning
         }
@@ -186,6 +193,7 @@ final class TranscriptionQueue: ObservableObject {
     func enqueue(_ docID: UUID, allowPartialAudio: Bool = false) {
         guard !preparingToQuit, canEnqueue(docID), let library,
               !library.pendingRecordingSaveIDs.contains(docID),
+              library.drafts.saveAll(in: library, documentID: docID),
               var doc = library.document(id: docID), doc.status != .recording else { return }
         errors[docID] = nil
         doc.status = .queued
@@ -309,7 +317,7 @@ final class TranscriptionQueue: ObservableObject {
     }
 
     private func transcribe(_ docID: UUID, allowPartialAudio: Bool) async {
-        guard let library, let options = optionsProvider?(),
+        guard let library, var options = optionsProvider?(),
               var original = library.document(id: docID) else { return }
         original.status = .transcribing
         original.failureReason = nil
@@ -324,8 +332,12 @@ final class TranscriptionQueue: ObservableObject {
             try Task.checkCancellation()
             let folder = library.folder(for: docID)
             let inputs = try Self.transcriptionInputs(for: original, folder: folder, allowPartialAudio: allowPartialAudio)
+            if let modelManager { options.model = try await modelManager.modelForTranscription() }
             var omitted = inputs.omitted
             try await transcriber.load(model: options.model)
+            if let modelManager, !modelManager.isDownloaded(options.model) {
+                modelManager.refresh(loadedVariant: options.model)
+            }
             var allSegments: [TranscriptSegment] = []
             var completedTracks = 0
             let trackCount = Double(inputs.tracks.count)
@@ -426,7 +438,11 @@ final class TranscriptionQueue: ObservableObject {
         let analysis = await SpeakerAnalysis.run(
             baseline, folder: library.folder(for: docID), model: options.speakerModel,
             analyzeImports: forceImports || options.analyzeImports,
-            splitAtSpeakerChanges: baseline.speakerEditsApplied != true, infer: inferSpeakers
+            splitAtSpeakerChanges: baseline.speakerEditsApplied != true,
+            sampleSingleVoice: baseline.expectedRemoteSpeakerCount == 1 && options.speakerModel == .community1
+                && (forceImports || VoiceProfileStore.shared.hasRememberedVoices)
+                && SpeakerDiarizer.modelsReady(for: .community1),
+            infer: inferSpeakers
         )
         guard !Task.isCancelled else {
             saveFailure("Speaker analysis was cancelled.", for: docID, speakersOnly: true)
@@ -440,6 +456,9 @@ final class TranscriptionQueue: ObservableObject {
         let unchanged = fresh.segments == baseline.segments && fresh.speakers == baseline.speakers
             && fresh.microphoneSpeakerName == baseline.microphoneSpeakerName
         fresh = SpeakerAnalysis.applying(analysis, to: fresh, basedOn: baseline)
+        if unchanged && analysis.speakerAnalysisStatus == .complete {
+            fresh.recognizeVoices(using: .shared)
+        }
         if applyCleanup, unchanged { fresh.segments = cleanup(fresh.segments) }
         if let eventID = fresh.calendarEventID {
             fresh.knownSpeakers = Self.mergedKnownSpeakers(

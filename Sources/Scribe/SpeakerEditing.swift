@@ -1,7 +1,7 @@
 import Foundation
 
-struct SpeakerEditingSnapshot {
-    fileprivate struct SegmentSpeaker {
+struct SpeakerEditingSnapshot: Equatable {
+    fileprivate struct SegmentSpeaker: Equatable {
         let segmentID: UUID
         let speakerID: UUID?
         let name: String?
@@ -27,6 +27,10 @@ struct SpeakerEditingSnapshot {
 }
 
 extension ScribeDocument {
+    var canEditSpeakers: Bool {
+        status != .queued && status != .transcribing && speakerAnalysisStatus != .running
+    }
+
     @discardableResult
     mutating func addRemoteSpeaker(name: String) -> UUID? {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -50,11 +54,24 @@ extension ScribeDocument {
         guard !name.isEmpty,
               let index = edited.speakers?.firstIndex(where: { $0.id == id && !$0.isMicrophone }),
               edited.speakers?[index].name != name || edited.speakers?[index].savedPersonID != savedPersonID else { return false }
+        let attendee = edited.speakers?.first { $0.id != id && VoiceProfileStore.namesMatch($0.name, name) && edited.isUnassignedAttendee($0) }
         edited.preserveDetectedSpeakers()
         edited.speakers?[index].name = name
         edited.speakers?[index].savedPersonID = savedPersonID
+        edited.speakers?[index].matchedVoiceLabel = nil
+        edited.speakers?[index].voiceMatchDismissed = VoiceProfileStore.isPlaceholder(name) ? true : nil
+        if let attendee { edited.speakers?.removeAll { $0.id == attendee.id } }
         edited.syncSpeakerNames()
         self = edited
+        return true
+    }
+
+    @discardableResult
+    mutating func dismissVoiceSuggestion(for id: UUID) -> Bool {
+        guard let index = speakers?.firstIndex(where: { $0.id == id && !$0.isMicrophone }),
+              speakers?[index].voiceMatchDismissed != true else { return false }
+        preserveDetectedSpeakers()
+        speakers?[index].voiceMatchDismissed = true
         return true
     }
 
@@ -129,7 +146,14 @@ extension ScribeDocument {
     }
 
     private mutating func preserveDetectedSpeakers() {
-        if detectedSpeakers == nil { detectedSpeakers = speakers }
+        if detectedSpeakers == nil {
+            detectedSpeakers = speakers?.map { person in
+                var original = person
+                original.name = person.matchedVoiceLabel ?? person.name
+                original.matchedVoiceLabel = nil
+                return original
+            }
+        }
         if detectedSpeakerAssignments == nil {
             detectedSpeakerAssignments = segments.compactMap { segment in
                 segment.speakerID.map { SpeakerAssignment(segmentID: segment.id, speakerID: $0) }

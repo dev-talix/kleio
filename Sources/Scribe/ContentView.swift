@@ -34,25 +34,13 @@ struct ContentView: View {
                     }
                 }
         }
-        .searchable(text: $searchText, placement: .sidebar, prompt: "Search transcripts")
+        .searchable(text: $searchText, placement: .sidebar, prompt: "Search recordings")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                RecordMenu()
-                Menu {
-                    Button {
-                        appState.presentImporter(.files)
-                    } label: {
-                        Label("Audio or Video Files…", systemImage: "waveform")
-                    }
-                    Button {
-                        appState.presentImporter(.podcast)
-                    } label: {
-                        Label("Podcast Speaker Tracks…", systemImage: "person.2.wave.2")
-                    }
-                } label: {
-                    Label("Import", systemImage: "square.and.arrow.down")
+                if appState.selection != .home {
+                    RecordMenu()
+                    ImportMenu()
                 }
-                .help("Transcribe an audio or video file (⌘O)")
             }
         }
         .fileImporter(
@@ -60,7 +48,12 @@ struct ContentView: View {
             allowedContentTypes: Importer.supportedTypes,
             allowsMultipleSelection: true
         ) { result in
-            if case .success(let urls) = result {
+            switch result {
+            case .failure(let error):
+                if (error as? CocoaError)?.code != .userCancelled {
+                    importer.recordError(error.localizedDescription)
+                }
+            case .success(let urls):
                 let mode = appState.importMode
                 Task {
                     switch mode {
@@ -84,6 +77,25 @@ struct ContentView: View {
             }
         }
         .environmentObject(playback)
+        .onReceive(appState.$selection.removeDuplicates()) { selection in
+            guard let id = playback.documentID else { return }
+            if selection != .home && selection != .document(id) { playback.unload() }
+        }
+        .onReceive(library.$documents) { documents in
+            let ids = Set(documents.map(\.id))
+            appState.readingPositions = appState.readingPositions.filter { ids.contains($0.key) }
+            guard let id = playback.documentID else { return }
+            guard let current = documents.first(where: { $0.id == id }) else {
+                playback.unload()
+                return
+            }
+            if [.recording, .queued, .transcribing].contains(current.status)
+                || (current.status != .ready && appState.selection == .home) { playback.unload() }
+        }
+        .onReceive(recording.$isStarting) { starting in
+            if starting { playback.pause() }
+        }
+        .onDisappear { playback.unload() }
         .alert("Library Problem", isPresented: Binding(
             get: { library.lastError != nil },
             set: { if !$0 { library.lastError = nil } }
@@ -107,23 +119,24 @@ struct ContentView: View {
         }
     }
 
-    @ViewBuilder
     private var detail: some View {
-        switch appState.selection {
-            case .home:
-                HomeView()
+        let selected = appState.selectedDocumentID.flatMap { library.document(id: $0) }
+        let showHome = appState.selection == .home || (appState.selectedDocumentID != nil && selected == nil)
+        return ZStack {
+            // Keep the library's actual scroll position and filter while a call is open.
+            HomeView(searchText: searchText)
+                .opacity(showHome ? 1 : 0)
+                .disabled(!showHome)
+                .accessibilityHidden(!showHome)
+                .allowsHitTesting(showHome)
+
+            if let selected {
+                DocumentDetailView(document: selected)
+                    .id(selected.id)
                     .background(Theme.paperBackground)
-            case .document(let id):
-                if let document = library.document(id: id) {
-                    DocumentDetailView(document: document)
-                        .id(document.id)
-                        .background(Theme.paperBackground)
-                } else {
-                    HomeView()
-                        .background(Theme.paperBackground)
-                }
-            case .meeting(let id):
+            } else if case .meeting(let id) = appState.selection {
                 MeetingDetailView(meetingID: id)
+            }
         }
     }
 
@@ -140,15 +153,37 @@ struct ContentView: View {
         Task { @MainActor in
             var urls: [URL] = []
             for provider in files {
-                let url: URL? = await withCheckedContinuation { continuation in
-                    _ = provider.loadObject(ofClass: URL.self) { url, _ in continuation.resume(returning: url) }
+                let (url, error): (URL?, Error?) = await withCheckedContinuation { continuation in
+                    _ = provider.loadObject(ofClass: URL.self) { url, error in continuation.resume(returning: (url, error)) }
                 }
-                if let url { urls.append(url) }
+                if let url {
+                    urls.append(url.standardizedFileURL)
+                } else {
+                    importer.recordError(error?.localizedDescription ?? "Kleio couldn't read the dropped file. Try Import files.")
+                }
             }
             let ids = await importer.importFiles(urls, library: library, queue: queue)
             if let first = ids.first { appState.select(document: first) }
         }
         return true
+    }
+}
+
+private struct ImportMenu: View {
+    @EnvironmentObject private var appState: AppState
+
+    var body: some View {
+        Menu {
+            Button { appState.presentImporter(.files) } label: {
+                Label("Audio or Video Files…", systemImage: "waveform")
+            }
+            Button { appState.presentImporter(.podcast) } label: {
+                Label("Podcast Speaker Tracks…", systemImage: "person.2.wave.2")
+            }
+        } label: {
+            Label("Import", systemImage: "square.and.arrow.down")
+        }
+        .help("Transcribe an audio or video file (⌘O)")
     }
 }
 
@@ -182,7 +217,7 @@ struct RecordMenu: View {
                     }
                 }
             } label: {
-                Label("Record", systemImage: "record.circle")
+                Label("Record", systemImage: "record.circle.fill")
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
@@ -207,10 +242,7 @@ struct SidebarView: View {
 
     private var filtered: [ScribeDocument] {
         guard !searchText.isEmpty else { return library.documents }
-        let query = searchText.lowercased()
-        return library.documents.filter {
-            $0.title.lowercased().contains(query) || $0.fullText.lowercased().contains(query)
-        }
+        return library.documents.filter { $0.matchesLibrarySearch(searchText) }
     }
 
     private var documentGroups: [DocumentGroup] {
@@ -292,13 +324,7 @@ struct SidebarView: View {
                     }
                 }
             }
-            if library.documents.isEmpty {
-                Section("Recordings") {
-                    Text("Your recordings will appear here.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-            } else if !searchText.isEmpty && filtered.isEmpty {
+            if !searchText.isEmpty && filtered.isEmpty {
                 Text("No matching recordings")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -378,10 +404,7 @@ private struct UpcomingMeetingRow: View {
 }
 
 struct SidebarRow: View {
-    @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var queue: TranscriptionQueue
-    @EnvironmentObject private var appState: AppState
-    @EnvironmentObject private var recording: RecordingSession
     let document: ScribeDocument
 
     var body: some View {
@@ -402,19 +425,7 @@ struct SidebarRow: View {
             }
         }
         .padding(.vertical, 7)
-        .contextMenu {
-            Button("Re-transcribe") { queue.enqueue(document.id) }
-                .disabled(document.status == .transcribing || document.status == .recording || (recording.activeDocumentID == document.id || recording.pendingSaveDocumentID == document.id))
-            Button("Reveal in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([library.folder(for: document.id)])
-            }
-            Divider()
-            Button("Delete", role: .destructive) {
-                if appState.selectedDocumentID == document.id { appState.selection = .home }
-                library.delete(document)
-            }
-            .disabled(document.status == .recording || (recording.activeDocumentID == document.id || recording.pendingSaveDocumentID == document.id))
-        }
+        .modifier(RecordingActions(document: document))
     }
 
     private var subtitle: String {
@@ -451,6 +462,103 @@ struct SidebarRow: View {
     }
 }
 
+private struct RecordingActions: ViewModifier {
+    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var recording: RecordingSession
+    @EnvironmentObject private var queue: TranscriptionQueue
+    @EnvironmentObject private var summaries: SummaryJobs
+    @EnvironmentObject private var appState: AppState
+    let document: ScribeDocument
+    @State private var confirmRemoval = false
+    @State private var confirmReplacement = false
+
+    private var isBusy: Bool {
+        recording.activeDocumentID == document.id || library.hasPendingRecordingSave(document.id)
+            || queue.currentDocumentID == document.id || queue.pendingSaveIDs.contains(document.id)
+            || summaries.runningIDs.contains(document.id) || summaries.pendingSaveIDs.contains(document.id)
+            || [.recording, .queued, .transcribing].contains(document.status)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .contextMenu {
+                Button(document.segments.isEmpty ? "Transcribe" : "Re-transcribe…") {
+                    if document.segments.isEmpty { queue.enqueue(document.id) }
+                    else { confirmReplacement = true }
+                }
+                .disabled(isBusy)
+                Button("Reveal in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([library.folder(for: document.id)])
+                }
+                Divider()
+                Button("Move to Trash…", role: .destructive) { confirmRemoval = true }
+                    .disabled(isBusy)
+            }
+            .confirmationDialog("Move \"\(document.title)\" to the Trash?", isPresented: $confirmRemoval) {
+                Button("Move to Trash", role: .destructive) {
+                    guard !isBusy, library.delete(document, moveToTrash: true) else { return }
+                    if appState.selectedDocumentID == document.id { appState.selection = .home }
+                }
+            } message: {
+                Text("This moves the recording, transcript, notes and summary to the Trash. Imported originals stay in place.")
+            }
+            .confirmationDialog("Replace the transcript for \"\(document.title)\"?", isPresented: $confirmReplacement) {
+                Button("Re-transcribe", role: .destructive) {
+                    guard !isBusy else { return }
+                    queue.enqueue(document.id)
+                }
+            } message: {
+                Text("A new transcript will replace your edits and speaker labels. The recording and notes will stay in your library.")
+            }
+    }
+}
+
+private struct LibraryPlayer: View {
+    @EnvironmentObject private var playback: PlaybackController
+    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var appState: AppState
+
+    var body: some View {
+        if let id = playback.documentID, let document = library.document(id: id),
+           playback.player != nil, playback.duration > 0 {
+            Divider()
+            HStack(spacing: 14) {
+                Button { playback.togglePlay() } label: {
+                    Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 30)).foregroundStyle(Color.accentColor)
+                }
+                .accessibilityLabel(playback.isPlaying ? "Pause" : "Play")
+                Button { appState.select(document: id) } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(document.title).font(.headline).lineLimit(1)
+                        Text("Return to call").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: 205, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .help("Return to call")
+                Text(playback.currentTime.clockString).monospacedDigit()
+                StaticWaveformView(
+                    samples: playback.waveformSamples,
+                    progress: playback.currentTime / playback.duration,
+                    onScrubChanged: { playback.scrub(to: $0 * playback.duration) },
+                    onSeek: { playback.endScrub(at: $0 * playback.duration) }
+                )
+                .frame(height: 30)
+                Text(playback.duration.clockString).monospacedDigit()
+                Button { playback.unload() } label: { Image(systemName: "xmark") }
+                    .accessibilityLabel("Close player")
+                    .help("Close player")
+            }
+            .buttonStyle(.plain)
+            .font(.callout)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 12)
+            .background(.bar)
+        }
+    }
+}
+
 /// App shortcuts and capture options stay together so the target is visible before starting.
 struct HomeView: View {
     @EnvironmentObject private var library: LibraryStore
@@ -471,73 +579,114 @@ struct HomeView: View {
     @State private var devices = AudioDevices.inputDevices()
     @State private var outputDevices = AudioDevices.outputDevices()
     @State private var showCaptureSettings = false
+    let searchText: String
+    @State private var filter: RecordingFilter = .all
 
     private var canStart: Bool { !recording.isBusy }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                header
-                VStack(alignment: .leading, spacing: 12) {
-                    recordCard
-                    speakerSetupNotices
-                }
-                quickActions
-
-                if calendarSync.isEnabled && calendarSync.upcomingMeetings.contains(where: {
-                    $0.isMeeting && Calendar.current.isDateInToday($0.start)
-                }) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        sectionTitle("Up next")
-                        UpNextStrip()
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    sectionTitle("Recent recordings")
-                    if recentDocuments.isEmpty {
-                        ContentUnavailableView("Your recordings live here", systemImage: "waveform",
-                            description: Text("Choose an app above, record a voice memo, or import a file."))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 20)
-                            .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
-                    } else {
-                        LazyVStack(spacing: 0) {
-                            ForEach(Array(recentDocuments.enumerated()), id: \.element.id) { index, document in
-                                if index > 0 { Divider().padding(.leading, 74) }
-                                RecentDocumentCard(document: document)
-                            }
-                        }
-                        .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
-                        .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius))
-                    }
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Text("Recordings").font(Theme.displayTitle(size: 28))
+                Spacer()
+                ImportMenu().fixedSize()
+                RecordMenu().fixedSize()
             }
-            .padding(.horizontal, 32)
-            .padding(.vertical, 28)
-            .frame(maxWidth: 1000, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            .controlSize(.large)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 20)
+            .padding(.bottom, 16)
+            .padding(.horizontal, 28)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if searchText.isEmpty {
+                        recorder
+                        if calendarSync.isEnabled && calendarSync.upcomingMeetings.contains(where: {
+                            $0.isMeeting && Calendar.current.isDateInToday($0.start)
+                        }) {
+                            UpNextStrip()
+                        }
+                    }
+                    recordingList
+                }
+                .padding(.horizontal, 28)
+                .padding(.bottom, 32)
+            }
+            if !recording.isBusy && appState.selection == .home { LibraryPlayer() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            devices = AudioDevices.inputDevices()
-            outputDevices = AudioDevices.outputDevices()
-        }
+        .background(Theme.cardBackground)
     }
 
-    private func sectionTitle(_ title: String) -> some View {
-        Text(title).font(.title3.weight(.semibold))
-    }
-
-    // MARK: Header
-
-    private var header: some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Home").font(Theme.displayTitle(size: 28))
-                Label("Record and transcribe on this Mac", systemImage: "lock.shield")
+    private var recordingList: some View {
+        let results = library.documents.filter { filter.includes($0) && $0.matchesLibrarySearch(searchText) }
+        let grouped = Dictionary(grouping: results) { Calendar.current.startOfDay(for: $0.createdAt) }
+        return LazyVStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 18) {
+                ForEach(RecordingFilter.allCases, id: \.self) { category in
+                    Button { filter = category } label: {
+                        Text(category.rawValue)
+                            .font(.system(size: 13, weight: filter == category ? .semibold : .medium))
+                            .foregroundStyle(filter == category ? Color.primary : .secondary)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                            .overlay(alignment: .bottom) {
+                                if filter == category { Capsule().fill(.tint).frame(height: 2) }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(filter == category ? .isSelected : [])
+                }
+                Spacer()
+                Text("\(results.count) \(results.count == 1 ? "recording" : "recordings")")
                     .font(.callout).foregroundStyle(.secondary)
             }
-            Spacer()
+            Divider()
+            if results.isEmpty {
+                Group {
+                    if !searchText.isEmpty {
+                        ContentUnavailableView.search(text: searchText)
+                    } else if library.documents.isEmpty {
+                        ContentUnavailableView("No recordings yet", systemImage: "waveform", description:
+                            Text("Record a conversation or drop audio and video files here."))
+                    } else {
+                        ContentUnavailableView {
+                            Label("No \(filter.rawValue.lowercased())", systemImage: "tray")
+                        } actions: {
+                            Button("Show all recordings") { filter = .all }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 210)
+            }
+            ForEach(grouped.keys.sorted(by: >), id: \.self) { day in
+                Text(Calendar.current.isDateInToday(day) ? "Today" : Calendar.current.isDateInYesterday(day)
+                     ? "Yesterday" : day.formatted(date: .long, time: .omitted))
+                    .font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+                    .padding(.top, 22).padding(.bottom, 4)
+                ForEach(grouped[day] ?? []) { document in
+                    RecordingRow(document: document)
+                    Divider().padding(.leading, 52)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var modelControl: some View {
+        if modelManager.downloadedVariants.isEmpty {
+            Button {
+                SettingsPane.select(.models)
+                openSettings()
+            } label: {
+                if modelManager.downloadProgress.isEmpty {
+                    Label("Choose model…", systemImage: "arrow.down.circle")
+                } else {
+                    HStack { ProgressView().controlSize(.small); Text("View downloads") }
+                }
+            }
+            .buttonStyle(.link)
+        } else {
             modelMenu
         }
     }
@@ -565,76 +714,78 @@ struct HomeView: View {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "cpu")
-                Text(ModelManager.info(for: modelManager.selectedVariant)?.displayName ?? "Choose model")
+                Text(ModelManager.displayName(for: modelManager.selectedVariant)).lineLimit(1)
                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
             }
             .font(.callout.weight(.medium))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Theme.cardBackground, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+            .foregroundStyle(.secondary)
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .fixedSize()
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Transcription model")
+        .accessibilityValue(ModelManager.displayName(for: modelManager.selectedVariant))
         .help("Transcription model")
     }
 
-    // MARK: Record card
-
-    private var recordCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                deviceSummary
-                Spacer(minLength: 12)
-                videoOptions
+    private var recorder: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Quick record").font(.headline)
+                Spacer()
+                Button(action: addShortcut) { Label("Add app", systemImage: "plus") }
+                    .buttonStyle(.link)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 76, maximum: 112), spacing: 6)], alignment: .leading, spacing: 8) {
+                Button { start(.microphoneOnly) } label: {
+                    AppTile(title: "Voice memo") { captureIcon("mic.fill", tint: .orange) }
+                }
+                .help("Record your microphone only")
+                Button { start(.meeting) } label: {
+                    AppTile(title: "Mac audio") { captureIcon("desktopcomputer", tint: .blue) }
+                }
+                .help("Record every app and your microphone")
+                ForEach(shortcuts.shortcuts) { shortcut in
+                    Button { start(.meeting, shortcut: shortcut) } label: {
+                        AppTile(title: shortcut.name) {
+                            Image(nsImage: shortcut.icon).resizable().frame(width: 36, height: 36)
+                        }
+                    }
+                    .help("Record \(shortcut.name) and your microphone. Browsers include all audible tabs.")
+                    .contextMenu {
+                        if let url = shortcut.applicationURL {
+                            Button("Open \(shortcut.name)") { NSWorkspace.shared.openApplication(at: url, configuration: .init()) }
+                        }
+                        Button("Remove Shortcut", role: .destructive) { shortcuts.remove(shortcut) }
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(!canStart)
             Divider()
-
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Record an app").font(.headline)
-                    Spacer()
-                    Text("App audio + your microphone. Browsers include all audible tabs.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 96, maximum: 150), spacing: 12)],
-                          alignment: .leading, spacing: 12) {
-                    ForEach(shortcuts.shortcuts) { shortcut in
-                        Button { start(.meeting, shortcut: shortcut) } label: {
-                            AppTile(title: shortcut.name) {
-                                Image(nsImage: shortcut.icon).resizable().frame(width: 38, height: 38)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canStart)
-                        .help("Record \(shortcut.name) audio and your microphone")
-                        .contextMenu {
-                            if let url = shortcut.applicationURL {
-                                Button("Open \(shortcut.name)") { NSWorkspace.shared.openApplication(at: url, configuration: .init()) }
-                            }
-                            Button("Remove Shortcut", role: .destructive) { shortcuts.remove(shortcut) }
-                        }
-                    }
-                    Button(action: addShortcut) {
-                        AppTile(title: "Add app", dashed: true) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 18, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 38, height: 38)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .help("Add an app you record often")
-                }
+            HStack(spacing: 14) {
+                deviceSummary
+                videoOptions
+                Spacer(minLength: 0)
+                modelControl
             }
-            .padding(18)
+            if modelManager.downloadedVariants.isEmpty, modelManager.downloadProgress.isEmpty {
+                Text("Choose a transcription model to use Kleio offline.").foregroundStyle(.secondary).font(.callout)
+            }
+            speakerSetupNotices
         }
-        .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .background(Theme.paperBackground, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
+    }
+
+    private func captureIcon(_ icon: String, tint: Color) -> some View {
+        Image(systemName: icon)
+            .font(.system(size: 17, weight: .medium))
+            .foregroundStyle(tint)
+            .frame(width: 32, height: 32)
+            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
     }
 
     /// A disconnected choice falls back to the system default when recording starts.
@@ -648,26 +799,15 @@ struct HomeView: View {
 
     private var deviceSummary: some View {
         Button { showCaptureSettings.toggle() } label: {
-            HStack(spacing: 14) {
-                deviceChip("mic.fill", deviceName(inputUID, in: devices))
-                deviceChip("headphones", deviceName(outputUID, in: outputDevices))
-                deviceChip("person.2.fill", participantsLabel)
-                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
-            }
-            .contentShape(Rectangle())
+            Label("Recording options", systemImage: "slider.horizontal.3")
+                .font(.callout.weight(.medium))
         }
         .buttonStyle(.plain)
         .disabled(!canStart)
+        .accessibilityLabel("Recording options")
+        .accessibilityValue("Microphone: \(deviceName(inputUID, in: devices)), output: \(deviceName(outputUID, in: outputDevices)), \(participantsLabel)")
         .help("Choose your microphone, headset, and number of other participants")
         .popover(isPresented: $showCaptureSettings, arrowEdge: .bottom) { captureSettings }
-    }
-
-    private func deviceChip(_ icon: String, _ text: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: icon).foregroundStyle(.tint).frame(width: 16)
-            Text(text).lineLimit(1)
-        }
-        .font(.callout)
     }
 
     private var captureSettings: some View {
@@ -722,7 +862,9 @@ struct HomeView: View {
                     Text("Window").tag("window")
                     Text("Display").tag("display")
                 }
-                .labelsHidden().fixedSize()
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
             }
             Toggle(isOn: $videoEnabled) {
                 Label("Video", systemImage: videoEnabled ? "video.fill" : "video")
@@ -744,35 +886,13 @@ struct HomeView: View {
         if speakerCount != 1, !SpeakerDiarizer.modelsReady(for: SpeakerDetectionModel(rawValue: speakerModel) ?? .community1) {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.down.circle")
-                Text("Download a speaker model to tell remote voices apart.")
+                Text("To tell remote voices apart, download a speaker model.")
                 Spacer(minLength: 8)
-                Button("Open Settings") { SettingsPane.select(.speakers); openSettings() }.buttonStyle(.link)
+                Button("Speaker settings…") { SettingsPane.select(.speakers); openSettings() }
+                    .buttonStyle(.link).foregroundStyle(.tint).fixedSize()
             }
             .font(.callout).foregroundStyle(.secondary)
             .padding(.horizontal, 4)
-        }
-    }
-
-    // MARK: Quick actions
-
-    private var quickActions: some View {
-        Grid(horizontalSpacing: 12, verticalSpacing: 12) {
-            GridRow {
-                QuickActionTile(title: "Voice memo", subtitle: "Microphone only", icon: "mic.fill", tint: .orange) {
-                    start(.microphoneOnly)
-                }
-                .disabled(!canStart)
-                QuickActionTile(title: "All Mac audio", subtitle: "Every app + mic", icon: "desktopcomputer", tint: .blue) {
-                    start(.meeting)
-                }
-                .disabled(!canStart)
-                QuickActionTile(title: "Import files", subtitle: "Audio or video", icon: "square.and.arrow.down", tint: .green) {
-                    appState.presentImporter(.files)
-                }
-                QuickActionTile(title: "Podcast tracks", subtitle: "One file per speaker", icon: "person.2.wave.2.fill", tint: .purple) {
-                    appState.presentImporter(.podcast)
-                }
-            }
         }
     }
 
@@ -797,17 +917,14 @@ struct HomeView: View {
         shortcuts.add(RecordingApplication(bundleID: bundleID, name: name))
     }
 
-    private var recentDocuments: [ScribeDocument] {
-        Array(library.documents.sorted { $0.createdAt > $1.createdAt }.prefix(12))
-    }
 }
 
 /// One app shortcut inside the record card.
 private struct AppTile<Icon: View>: View {
     let title: String
-    var dashed = false
     @ViewBuilder let icon: Icon
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
     var body: some View {
@@ -816,63 +933,14 @@ private struct AppTile<Icon: View>: View {
             Text(title)
                 .font(.system(size: 12, weight: .medium))
                 .lineLimit(1)
-                .foregroundStyle(dashed ? .secondary : .primary)
         }
-        .padding(.vertical, 14)
-        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity)
-        .background {
-            RoundedRectangle(cornerRadius: 12)
-                .fill(dashed ? Color.clear : Color.primary.opacity(hovering && isEnabled ? 0.08 : 0.04))
-        }
-        .overlay {
-            if dashed {
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(Color.secondary.opacity(hovering ? 0.6 : 0.35), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-            }
-        }
+        .background(Color.primary.opacity(hovering && isEnabled ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 12))
         .opacity(isEnabled ? 1 : 0.5)
         .contentShape(RoundedRectangle(cornerRadius: 12))
         .onHover { hovering = $0 }
-        .animation(.easeOut(duration: 0.12), value: hovering)
-    }
-}
-
-/// Equal-size secondary ways to start, below the record card.
-private struct QuickActionTile: View {
-    let title: String
-    let subtitle: String
-    let icon: String
-    let tint: Color
-    let action: () -> Void
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: icon)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .frame(width: 34, height: 34)
-                    .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.cardBackground, in: RoundedRectangle(cornerRadius: Theme.cardRadius))
-            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius)
-                .strokeBorder(Color.accentColor.opacity(hovering && isEnabled ? 0.35 : 0)))
-            .opacity(isEnabled ? 1 : 0.5)
-            .contentShape(RoundedRectangle(cornerRadius: Theme.cardRadius))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: 0.12), value: hovering)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
     }
 }
 
@@ -889,11 +957,31 @@ struct RemoteSpeakerCountPicker: View {
     }
 }
 
-struct RecentDocumentCard: View {
-    @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var queue: TranscriptionQueue
+enum RecordingFilter: String, CaseIterable {
+    case all = "All", meetings = "Meetings", memos = "Voice memos", imports = "Imports"
+
+    func includes(_ document: ScribeDocument) -> Bool {
+        let memo = !document.tracks.isEmpty && document.tracks.allSatisfy { $0.source == .microphone }
+        switch self {
+        case .all: return true
+        case .meetings: return document.kind == .recording && !memo
+        case .memos: return document.kind == .recording && memo
+        case .imports: return document.kind == .imported
+        }
+    }
+}
+
+extension ScribeDocument {
+    func matchesLibrarySearch(_ query: String) -> Bool {
+        query.isEmpty || title.localizedStandardContains(query)
+            || speakers?.contains { $0.name.localizedStandardContains(query) } == true
+            || notes?.contains { $0.text.localizedStandardContains(query) } == true
+            || segments.contains { $0.text.localizedStandardContains(query) || $0.speaker?.localizedStandardContains(query) == true }
+    }
+}
+
+private struct RecordingRow: View {
     @EnvironmentObject private var appState: AppState
-    @EnvironmentObject private var recording: RecordingSession
     let document: ScribeDocument
     @State private var hovering = false
 
@@ -901,65 +989,59 @@ struct RecentDocumentCard: View {
         Button {
             appState.select(document: document.id)
         } label: {
-            HStack(spacing: 16) {
-                Image(systemName: document.videoTracks?.isEmpty == false ? "video" : "waveform")
-                    .font(.system(size: 18))
-                    .foregroundStyle(.tint)
-                    .frame(width: 40, height: 40)
-                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(document.title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .lineLimit(1)
-                    Text(previewText)
-                        .font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text("\(document.createdAt.formatted(date: .abbreviated, time: .shortened)) · \(document.duration.clockString) · \(statusLabel)")
-                        .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+            HStack(spacing: 14) {
+                sourceIcon.frame(width: 38)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(document.title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                    Text(document.speakerAnalysisStatus == .failed && document.status == .ready
+                         ? "Speakers need review" : document.recordingPreview)
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold)).foregroundStyle(.tertiary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if document.status == .ready {
+                    let ids = Set(document.segments.compactMap(\.speakerID))
+                    let people = (document.speakers ?? []).filter { ids.contains($0.id) }
+                    HStack(spacing: -6) {
+                        ForEach(people.prefix(3)) { person in
+                            SpeakerAvatar(person: person, size: 26)
+                                .overlay(Circle().stroke(Theme.cardBackground, lineWidth: 2))
+                        }
+                        if people.count > 3 { Text("+\(people.count - 3)").font(.caption).padding(.leading, 10) }
+                    }
+                    .help(people.map(\.name).joined(separator: ", "))
+                }
+                VStack(alignment: .trailing, spacing: 5) {
+                    Text(document.createdAt.formatted(date: .omitted, time: .shortened))
+                    Text(document.duration.clockString).monospacedDigit()
+                }
+                .font(.callout).foregroundStyle(.secondary).fixedSize().frame(minWidth: 70, alignment: .trailing)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
             }
-            .padding(18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(hovering ? Color.accentColor.opacity(0.05) : .clear)
+            .padding(.vertical, 15)
+            .padding(.horizontal, 8)
+            .background(hovering ? Color.accentColor.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 10))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .animation(.easeOut(duration: 0.15), value: hovering)
-        .contextMenu {
-            Button("Re-transcribe") { queue.enqueue(document.id) }
-                .disabled(document.status == .transcribing || document.status == .recording || (recording.activeDocumentID == document.id || recording.pendingSaveDocumentID == document.id))
-            Button("Reveal in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([library.folder(for: document.id)])
-            }
-            Divider()
-            Button("Delete", role: .destructive) {
-                if appState.selectedDocumentID == document.id { appState.selection = .home }
-                library.delete(document)
-            }
-            .disabled(document.status == .recording || (recording.activeDocumentID == document.id || recording.pendingSaveDocumentID == document.id))
-        }
+        .modifier(RecordingActions(document: document))
     }
 
-    private var previewText: String {
-        guard !document.segments.isEmpty else {
-            return "Transcript will appear here when processing finishes."
+    @ViewBuilder
+    private var sourceIcon: some View {
+        if document.status == .failed || document.status == .recovered || document.speakerAnalysisStatus == .failed {
+            Image(systemName: "exclamationmark.triangle.fill").font(.title2).foregroundStyle(.orange)
+        } else if let id = document.recordingAppBundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                .resizable().frame(width: 36, height: 36).help(document.recordingAppName ?? "App recording")
+        } else {
+            let memo = RecordingFilter.memos.includes(document)
+            Image(systemName: memo ? "mic.fill" : document.kind == .imported ? "doc.text.fill" : "waveform")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(memo ? Color.orange : .accentColor)
+                .frame(width: 34, height: 34)
+                .background((memo ? Color.orange : .accentColor).opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
         }
-        return document.segments.prefix(6).map(\.text).joined(separator: " ")
-    }
-
-    private var statusLabel: String {
-        guard document.status == .ready else { return document.status.rawValue.capitalized }
-        if document.speakerAnalysisStatus == .failed { return "Speakers need review" }
-        let labels = Set(document.segments.map { document.speakerName(for: $0) })
-        let unresolved = labels.contains("Uncertain speaker") || labels.contains("Unanalyzed audio")
-        let count = labels.subtracting(["Uncertain speaker", "Unanalyzed audio"]).count
-        if count == 0 { return unresolved ? "Speakers need review" : "No speech" }
-        let countLabel = count == 1 ? "1 speaker" : "\(count) speakers"
-        return unresolved ? countLabel + " · review needed" : countLabel
     }
 }
 
@@ -1020,9 +1102,11 @@ struct DocumentDetailView: View {
 
 struct TranscribingView: View {
     @EnvironmentObject private var queue: TranscriptionQueue
+    @EnvironmentObject private var modelManager: ModelManager
     let document: ScribeDocument
 
     private var waiting: Bool { document.status == .queued }
+    private var preparingModel: Bool { fraction == 0 && modelManager.downloadedVariants.isEmpty }
     private var needsSave: Bool { queue.pendingSaveIDs.contains(document.id) }
     private var fraction: Double { min(1, max(0, queue.progress[document.id] ?? 0)) }
 
@@ -1035,7 +1119,8 @@ struct TranscribingView: View {
                 .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 18))
 
             VStack(spacing: 8) {
-                Text(needsSave ? "Waiting to save" : waiting ? "Waiting to transcribe" : "Creating your transcript")
+                Text(needsSave ? "Waiting to save" : waiting ? "Waiting to transcribe"
+                     : preparingModel ? "Preparing the model" : "Creating your transcript")
                     .font(.title2.weight(.semibold))
                 Text(document.title)
                     .font(.callout)
@@ -1051,6 +1136,7 @@ struct TranscribingView: View {
 
             Text(needsSave ? "Retry saving to continue. Your recording is still available."
                  : waiting ? "This recording will start when the current task finishes."
+                 : preparingModel ? "The first download needs an internet connection. Your recording stays on this Mac."
                  : "Processing audio on this Mac. You can browse your recordings while it finishes.")
                 .font(.callout)
                 .foregroundStyle(.secondary)

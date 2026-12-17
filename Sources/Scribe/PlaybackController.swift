@@ -16,7 +16,10 @@ final class PlaybackController: ObservableObject {
             if isPlaying { player?.rate = rate }
         }
     }
-    private(set) var documentID: UUID?
+    @Published private(set) var documentID: UUID?
+    @Published private(set) var waveformSamples: [Float] = []
+    private var waveformTask: Task<Void, Never>?
+    private var savedTimes: [UUID: TimeInterval] = [:]
 
     @Published private(set) var player: AVPlayer?
     @Published private(set) var lastError: String?
@@ -36,7 +39,7 @@ final class PlaybackController: ObservableObject {
     private var endObserver: NSObjectProtocol?
 
     func load(document: ScribeDocument, folder: URL? = nil) async {
-        guard documentID != document.id else { return }
+        guard !Task.isCancelled, documentID != document.id else { return }
         unload()
         documentID = document.id
         let generation = loadGeneration
@@ -56,6 +59,7 @@ final class PlaybackController: ObservableObject {
             } catch { failures.append("\(track.fileName): \(error.localizedDescription)") }
         }
         guard generation == loadGeneration else { return }
+        if Task.isCancelled { unload(); return }
         lastError = failures.isEmpty ? nil : "Some media could not be opened. " + failures.joined(separator: " ")
         guard !composition.tracks.isEmpty else { documentID = nil; return }
 
@@ -65,6 +69,14 @@ final class PlaybackController: ObservableObject {
         self.player = player
         let compositionDuration = composition.duration.seconds
         duration = compositionDuration.isFinite && compositionDuration >= 0 ? compositionDuration : 0
+        let tracks = document.tracks.map {
+            WaveformSampler.Track(url: folder.appendingPathComponent($0.fileName), startOffset: $0.startOffset ?? 0)
+        }
+        waveformTask = Task { [weak self, duration] in
+            let samples = await WaveformSampler.samples(for: tracks, totalDuration: duration)
+            guard !Task.isCancelled, self?.loadGeneration == generation else { return }
+            self?.waveformSamples = samples
+        }
         playbackObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             Task { @MainActor in
                 guard self?.loadGeneration == generation else { return }
@@ -102,6 +114,9 @@ final class PlaybackController: ObservableObject {
                 self.currentTime = 0
             }
         }
+        if let time = savedTimes[document.id], time > 0 && time < duration {
+            seek(to: time)
+        }
     }
 
     private static func insert(url: URL, type: AVMediaType, offset: TimeInterval, into composition: AVMutableComposition) async throws {
@@ -126,7 +141,11 @@ final class PlaybackController: ObservableObject {
     }
 
     func unload() {
+        if let documentID, player != nil { savedTimes[documentID] = currentTime }
         loadGeneration = UUID()
+        waveformTask?.cancel()
+        waveformTask = nil
+        waveformSamples = []
         scrubThrottleTask?.cancel()
         scrubThrottleTask = nil
         pendingScrubTime = nil
@@ -153,11 +172,15 @@ final class PlaybackController: ObservableObject {
         duration = 0
     }
 
+    func pause() {
+        player?.pause()
+        isPlaying = false
+    }
+
     func togglePlay() {
         guard let player else { return }
         if isPlaying {
-            player.pause()
-            isPlaying = false
+            pause()
         } else {
             player.rate = rate
             isPlaying = true

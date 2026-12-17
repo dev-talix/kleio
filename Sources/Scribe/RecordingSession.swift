@@ -141,6 +141,7 @@ final class RecordingSession: ObservableObject {
     private var timer: Timer?
     private var finalizationTask: Task<Void, Never>?
     private var cancelStart = false
+    private var preparingToQuit = false
     private var captureFailure: String?
     private var failureState = CaptureFailureState()
     private var sampleCount = 0
@@ -475,13 +476,14 @@ final class RecordingSession: ObservableObject {
             doc.failureReason = self.captureFailure
             let disposition: PendingRecordingSave.Disposition = discard
                 ? .discard : (self.captureFailure == nil && queue != nil ? .enqueue : .keep)
-            guard library.finalizeRecording(doc, retryDisposition: disposition) else {
+            guard library.finalizeRecording(doc, retryDisposition: disposition,
+                                            deferringTranscription: self.preparingToQuit) else {
                 self.lastError = library.lastError
                 return
             }
             if discard {
                 if !library.delete(doc) { self.lastError = library.lastError }
-            } else if self.captureFailure == nil {
+            } else if disposition == .enqueue && !self.preparingToQuit {
                 if let queue { self.dependencies.enqueue(queue, doc.id) }
             }
         }
@@ -490,7 +492,7 @@ final class RecordingSession: ObservableObject {
     func retryFinalSave(library: LibraryStore, queue: TranscriptionQueue) {
         guard useLibrary(library) else { return }
         guard let id = pendingSaveDocumentID,
-              let disposition = library.retryPendingRecordingSave(id) else {
+              let disposition = library.retryPendingRecordingSave(id, deferringTranscription: preparingToQuit) else {
             if library.hasPendingRecordingSaves { lastError = library.lastError }
             return
         }
@@ -507,6 +509,8 @@ final class RecordingSession: ObservableObject {
 
     func prepareToQuit(library: LibraryStore, queue: TranscriptionQueue) async {
         guard useLibrary(library) else { return }
+        preparingToQuit = true
+        defer { preparingToQuit = false }
         if isStarting {
             cancelStart = true
             await capture?.cancelStart()

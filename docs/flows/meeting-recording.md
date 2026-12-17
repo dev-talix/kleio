@@ -65,7 +65,7 @@ At the first build, real Zoom/Teams/Meet/Slack recordings, speaker-model downloa
 
 ## Corrections and model limits
 
-Saved-person creation is an explicit checkbox. Choosing or renaming a document speaker does not change saved voice fingerprints. Existing voice-profile names can seed the independent name list without moving embeddings.
+Saving a person and remembering a voice are separate choices. Remembering a voice also saves the name. Only explicit enrollment writes a voice sample to the shared local store. Existing profile names can seed the independent name list, but profiles without an enrollment flag stay inactive. Community-1 matches run after successful analysis and when a recording opens. Ambiguous results require review in People.
 
 The microphone remains fixed. One-other-person mode bypasses both diarization models and yields one remote label. Community-1 uses a supplied count as a clustering constraint. Sortformer requires a declared two to four remote participants and can still produce false splits within its four output groups. Uncertain and unanalyzed audio are review labels, excluded from the dashboard's participant count.
 

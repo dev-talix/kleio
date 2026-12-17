@@ -3,6 +3,40 @@ import XCTest
 
 final class RecordingPersistenceTests: XCTestCase {
     @MainActor
+    func testUnreadableLibraryIsReportedButFirstLaunchIsQuiet() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        XCTAssertNil(LibraryStore(baseURL: root).lastError)
+        try Data("occupied".utf8).write(to: root)
+        XCTAssertNotNil(LibraryStore(baseURL: root).lastError)
+    }
+
+    @MainActor
+    func testMisfiledCrashMarkerCannotOverwriteAnotherRecording() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = ScribeDocument(title: "Original", kind: .recording, status: .ready)
+        let library = LibraryStore(baseURL: root)
+        XCTAssertTrue(library.add(original))
+        let manifest = library.folder(for: original.id).appendingPathComponent("document.json")
+        let originalData = try Data(contentsOf: manifest)
+        let other = library.folder(for: UUID())
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        var stale = original
+        stale.status = .recording
+        stale.title = "Interrupted"
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(stale).write(to: other.appendingPathComponent("document.json"))
+
+        let reopened = LibraryStore(baseURL: root)
+        XCTAssertEqual(reopened.documents.map(\.title), ["Original"])
+        XCTAssertNotNil(reopened.lastError)
+        XCTAssertEqual(try Data(contentsOf: manifest), originalData)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.path))
+    }
+
+    @MainActor
     func testFailedSaveDoesNotPublishUnpersistedDocument() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try Data("occupied".utf8).write(to: root)

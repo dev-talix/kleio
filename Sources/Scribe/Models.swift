@@ -44,6 +44,9 @@ struct DocumentSpeaker: Codable, Identifiable, Hashable {
     var name: String
     var isMicrophone: Bool = false
     var savedPersonID: UUID? = nil
+    /// Retain the detected label so a mistaken automatic name can be removed.
+    var matchedVoiceLabel: String?
+    var voiceMatchDismissed: Bool?
 }
 
 struct SpeakerAssignment: Codable, Hashable {
@@ -156,8 +159,7 @@ struct ScribeDocument: Codable, Identifiable, Hashable {
     /// Explicit people retained even before a segment has been assigned to
     /// them. Optional for backward compatibility with existing libraries.
     var knownSpeakers: [String]?
-    /// Cluster-centroid embeddings keyed by the current user-facing speaker
-    /// label. Optional for backward compatibility with existing libraries.
+    /// Community-1 centroids keyed by the original detection label.
     var speakerVoiceprints: [String: [Float]]?
     /// Watch-folder jobs can export beside the source automatically once the
     /// queue finishes. Values are `ExportFormat.rawValue` strings.
@@ -186,8 +188,29 @@ struct ScribeDocument: Codable, Identifiable, Hashable {
     var recoveredAt: Date?
     var transcriptionWarning: String?
 
+    func hasValidReferences(in folder: URL) -> Bool {
+        folder.lastPathComponent == id.uuidString
+            && tracks.allSatisfy { $0.fileName.isSafeFileName }
+            && (videoTracks ?? []).allSatisfy { $0.fileName.isSafeFileName }
+            && Set(segments.map(\.id)).count == segments.count
+            && Set((speakers ?? []).map(\.id)).count == (speakers ?? []).count
+    }
+
     var fullText: String {
         segments.map(\.text).joined(separator: " ")
+    }
+
+    var recordingPreview: String {
+        switch status {
+        case .recording: return "Recording in progress"
+        case .queued: return "Waiting to transcribe"
+        case .transcribing: return "Creating transcript…"
+        case .failed: return "Transcription stopped. Open to review the audio or try again."
+        case .recovered: return "Open to check the saved audio before transcribing."
+        case .ready:
+            if segments.isEmpty { return "No speech detected" }
+            return segments.prefix(6).map(\.text).joined(separator: " ")
+        }
     }
 
     var isMeetingRecording: Bool {
@@ -237,6 +260,12 @@ struct ScribeDocument: Codable, Identifiable, Hashable {
             voiceprints[newName] = embedding
         }
         speakerVoiceprints = voiceprints
+    }
+}
+
+extension String {
+    var isSafeFileName: Bool {
+        !isEmpty && self != "." && self != ".." && !contains("/") && !contains("\\") && !contains("\0")
     }
 }
 
